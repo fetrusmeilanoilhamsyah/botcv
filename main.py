@@ -30,7 +30,6 @@ from config import (
     JOB_CLEANUP_DISK_INTERVAL,
     SESSION_STUCK_TIMEOUT,
     HEALTH_PORT,       # FIX: import dari config agar konsisten
-    WEBHOOK_PORT,      # FIX: import dari config agar konsisten (default 8081 ≠ 8080)
     LOCAL_BOT_API_PORT,
 )
 from database import db
@@ -912,7 +911,7 @@ def _run_health_server():
     app = web.Application()
     app.router.add_get("/health", health)
     # FIX: gunakan HEALTH_PORT dari config (bukan os.getenv ulang)
-    web.run_app(app, host="0.0.0.0", port=HEALTH_PORT, print=None, handle_signals=False)
+    web.run_app(app, host="127.0.0.1", port=HEALTH_PORT, print=None, handle_signals=False)
 
 
 # ── main ────────────────────────────────────────────────────────────────────────
@@ -946,26 +945,6 @@ def main():
                 logger.info("Startup: %d VIP expired", expired)
         except Exception as e:
             logger.error("Startup VIP expiration failed: %s", e)
-
-        # ── Pakasir webhook server ──
-        if os.getenv("PAKASIR_ENABLED", "false").lower() == "true" and VIP_PAKASIR_MODE:
-            # Validasi: pastikan WEBHOOK_PORT != HEALTH_PORT agar tidak bentrok
-            if WEBHOOK_PORT == HEALTH_PORT:
-                logger.error(
-                    "WEBHOOK_PORT (%s) == HEALTH_PORT (%s)! Ganti salah satunya di .env. "
-                    "Webhook server TIDAK dijalankan untuk mencegah crash.",
-                    WEBHOOK_PORT, HEALTH_PORT
-                )
-            else:
-                try:
-                    import asyncio
-                    from webhook_pakasir import start_webhook_server_thread
-                    # Ambil running event loop dari thread utama bot
-                    loop = asyncio.get_running_loop()
-                    start_webhook_server_thread(WEBHOOK_PORT, application.bot, loop)
-                    logger.info("Pakasir webhook server started on port %s", WEBHOOK_PORT)
-                except Exception as e:
-                    logger.error("Gagal start webhook server: %s", e)
 
     app = (
         ApplicationBuilder()

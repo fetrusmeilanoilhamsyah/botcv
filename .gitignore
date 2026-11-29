@@ -7,3 +7,4 @@ database/*.db
 database/*.db-wal
 database/*.db-shm
 __pycache__/
+maintenance_mode.json
