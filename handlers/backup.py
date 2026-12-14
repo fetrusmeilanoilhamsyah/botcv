@@ -2,19 +2,46 @@
 handlers/backup.py - Command handler untuk backup database secara manual bagi Admin.
 """
 import os
-import shutil
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
 from datetime import datetime
 from telegram import Update
 from telegram.ext import ContextTypes
 from middleware.auth import require_admin
 from database.db import DB_PATH
 
+def _create_sqlite_backup(source_path, output_dir, prefix):
+    """Create a private, standalone snapshot including committed WAL pages."""
+    with tempfile.NamedTemporaryFile(dir=output_dir, prefix=prefix, suffix=".db", delete=False) as temp:
+        backup_path = temp.name
+
+    source_uri = Path(source_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(source_uri, uri=True)) as source:
+        with closing(sqlite3.connect(backup_path)) as destination:
+            source.backup(destination)
+            destination.execute("PRAGMA journal_mode=DELETE")
+            if destination.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("SQLite backup failed its integrity check")
+    return backup_path
+
+
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Mengirimkan salinan file database.db kepada admin secara privat."""
     if not await require_admin(update, context):
         return
 
-    chat_id = update.effective_chat.id if update.effective_chat else update.effective_user.id
+    chat = update.effective_chat
+    if chat is None or chat.type != "private":
+        feedback = "Jalankan /backup lewat chat pribadi dengan bot agar data tetap privat."
+        if update.callback_query:
+            await update.callback_query.answer(feedback, show_alert=True)
+        elif update.effective_message:
+            await update.effective_message.reply_text(feedback)
+        return
+
+    chat_id = update.effective_user.id
     if update.callback_query:
         query = update.callback_query
         try:
@@ -33,14 +60,12 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_filename = f"backup_database_{timestamp}.db"
         
-        # Buat temporary backup path di direktori yang sama dengan bot.db
-        temp_dir = os.path.dirname(DB_PATH)
-        backup_path = os.path.join(temp_dir, backup_filename)
-        
-        # Lakukan penyalinan file untuk menghindari file locking secara async
+        # Snapshot SQLite mencakup transaksi yang sudah commit di WAL.
         import asyncio
-        await asyncio.to_thread(shutil.copy2, DB_PATH, backup_path)
-        
+        backup_path = await asyncio.to_thread(
+            _create_sqlite_backup, DB_PATH, os.path.dirname(DB_PATH), f"backup_database_{timestamp}_"
+        )
+
         # Kirim dokumen database ke ID chat admin secara aman
         with open(backup_path, "rb") as f:
             await context.bot.send_document(

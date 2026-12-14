@@ -8,6 +8,7 @@ Key improvements:
 4. Database indexes for faster queries
 """
 import sqlite3
+from dotenv import dotenv_values
 import os
 from datetime import datetime, timedelta
 import queue
@@ -19,7 +20,12 @@ import logging
 # Setup logger
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "bot.db")
+_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = (
+    os.environ.get("BOTCV_DB_PATH")
+    or dotenv_values(os.path.join(_project_root, ".env")).get("BOTCV_DB_PATH")
+    or os.path.join(os.path.dirname(__file__), "bot.db")
+)
 
 # ─── CONNECTION POOL ──────────────────────────────────────────────────────────
 _conn_pool = queue.Queue(maxsize=8)

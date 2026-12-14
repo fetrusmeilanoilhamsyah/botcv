@@ -366,3 +366,8 @@ sqlite3 /opt/botcv/database/bot.db "SELECT order_id, user_id, amount, status, cr
 ## License
 
 Copyright (c) 2026 Fetrus Meilano Ilhamsyah — MIT License
+
+
+## Basis data produksi VPS
+
+Pada layanan systemd botcv, basis data aktif berada di `/var/lib/botcv/bot.db`. Konfigurasi `BOTCV_DB_PATH` di .env juga dipakai oleh perintah administrasi. Salinan sebelum migrasi di `/opt/botcv/database/bot.db` disimpan sebagai arsip. Gunakan fitur backup SQLite untuk mencadangkan data aktif yang menggunakan WAL.
