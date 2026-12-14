@@ -741,8 +741,9 @@ def create_payment(
     qr_chat_id: int = None,
     qr_message_id: int = None,
     txn_id: str = None,
+    payment_method: str = "qris",
 ) -> bool:
-    """Create new payment record. txn_id wajib diisi untuk Pakasir API v2."""
+    """Create new payment record."""
     try:
         with get_connection() as conn:
             conn.execute("""
@@ -751,10 +752,10 @@ def create_payment(
                     payment_method, payment_number, expired_at, status,
                     qr_chat_id, qr_message_id, txn_id
                 )
-                VALUES (?, ?, ?, ?, 'qris', ?, ?, 'pending', ?, ?, ?)
-            """, (user_id, order_id, amount, package_days, payment_number, expired_at, qr_chat_id, qr_message_id, txn_id))
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            """, (user_id, order_id, amount, package_days, payment_method, payment_number, expired_at, qr_chat_id, qr_message_id, txn_id))
             conn.commit()
-        logger.info(f"[DB] Payment created: {order_id} | txn_id={txn_id} for user {user_id}")
+        logger.info(f"[DB] Payment created: {order_id} | method={payment_method} | txn_id={txn_id} for user {user_id}")
         return True
     except sqlite3.IntegrityError as e:
         logger.error(f"[DB] Payment create failed (duplicate?): {e}")
@@ -762,6 +763,157 @@ def create_payment(
     except Exception as e:
         logger.error(f"[DB] Payment create exception: {e}")
         return False
+
+
+def allocate_unique_amount(base_amount: int, min_code: int = 1, max_code: int = 99) -> int:
+    """
+    Alokasikan nominal unik (base_amount + kode unik) yang tidak bentrok dengan
+    transaksi lain yang sedang berstatus 'pending' atau 'waiting_verification'.
+    Memudahkan audit mutasi QRIS merchant.
+    """
+    import random
+    try:
+        with get_connection() as conn:
+            rows = conn.execute(
+                """SELECT amount FROM payments
+                   WHERE status IN ('pending', 'waiting_verification')
+                     AND amount BETWEEN ? AND ?""",
+                (base_amount + min_code, base_amount + 499),
+            ).fetchall()
+        used = {int(r["amount"]) for r in rows}
+
+        # Utamakan rentang kecil (1..99), perluas ke 100..499 jika penuh
+        candidates = [base_amount + c for c in range(min_code, max_code + 1) if (base_amount + c) not in used]
+        if not candidates:
+            candidates = [base_amount + c for c in range(max_code + 1, 500) if (base_amount + c) not in used]
+        if candidates:
+            return random.choice(candidates)
+        return base_amount + random.randint(min_code, max_code)
+    except Exception as e:
+        logger.error(f"[DB] allocate_unique_amount exception: {e}")
+        return base_amount + random.randint(min_code, max_code)
+
+
+def update_payment_qr_message(order_id: str, qr_chat_id: int, qr_message_id: int) -> bool:
+    """Simpan chat_id dan message_id pesan QR agar bisa dihapus otomatis saat selesai/expired."""
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE payments SET qr_chat_id = ?, qr_message_id = ? WHERE order_id = ?",
+                (qr_chat_id, qr_message_id, order_id),
+            )
+            conn.commit()
+        return True
+    except Exception as e:
+        logger.error(f"[DB] update_payment_qr_message exception: {e}")
+        return False
+
+
+def get_latest_pending_manual_payment(user_id: int):
+    """Ambil transaksi QRIS manual terbaru milik user yang masih berstatus 'pending'."""
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                """SELECT * FROM payments
+                   WHERE user_id = ? AND status = 'pending' AND payment_method = 'qris_manual'
+                   ORDER BY id DESC LIMIT 1""",
+                (user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+    except Exception as e:
+        logger.error(f"[DB] get_latest_pending_manual_payment exception: {e}")
+        return None
+
+
+def mark_payment_waiting_verification(order_id: str, user_id: int, proof_ref: str = None) -> bool:
+    """
+    ATOMIC: Pindahkan status dari 'pending' -> 'waiting_verification' setelah user kirim bukti bayar.
+    Status 'waiting_verification' tidak akan di-expire oleh job otomatis saat menunggu verifikasi admin.
+    """
+    try:
+        with get_connection() as conn:
+            result = conn.execute(
+                """UPDATE payments
+                   SET status = 'waiting_verification',
+                       txn_id = COALESCE(?, txn_id)
+                   WHERE order_id = ? AND user_id = ? AND status = 'pending'""",
+                (proof_ref, order_id, user_id),
+            )
+            conn.commit()
+            updated = result.rowcount > 0
+            if updated:
+                logger.info("[DB] Payment %s -> waiting_verification", order_id)
+            return updated
+    except Exception as e:
+        logger.error(f"[DB] mark_payment_waiting_verification exception: {e}")
+        return False
+
+
+def approve_payment_if_waiting(order_id: str, completed_at: str = None) -> bool:
+    """
+    ATOMIC: Set status='completed' HANYA jika status masih 'waiting_verification' atau 'pending'.
+    Mencegah double-activation jika tombol Approve diklik lebih dari sekali.
+    """
+    try:
+        ts = completed_at or datetime.now().isoformat()
+        with get_connection() as conn:
+            result = conn.execute(
+                """UPDATE payments
+                   SET status = 'completed', completed_at = ?
+                   WHERE order_id = ? AND status IN ('waiting_verification', 'pending')""",
+                (ts, order_id),
+            )
+            conn.commit()
+            updated = result.rowcount > 0
+            if updated:
+                logger.info("[DB] approve_payment_if_waiting: %s approved", order_id)
+            else:
+                logger.info("[DB] approve_payment_if_waiting: %s already processed, skip", order_id)
+            return updated
+    except Exception as e:
+        logger.error(f"[DB] approve_payment_if_waiting exception: {e}")
+        return False
+
+
+def reject_payment_if_waiting(order_id: str) -> bool:
+    """
+    ATOMIC: Set status='rejected' HANYA jika status masih 'waiting_verification' atau 'pending'.
+    """
+    try:
+        with get_connection() as conn:
+            result = conn.execute(
+                """UPDATE payments
+                   SET status = 'rejected'
+                   WHERE order_id = ? AND status IN ('waiting_verification', 'pending')""",
+                (order_id,),
+            )
+            conn.commit()
+            updated = result.rowcount > 0
+            if updated:
+                logger.info("[DB] reject_payment_if_waiting: %s rejected", order_id)
+            return updated
+    except Exception as e:
+        logger.error(f"[DB] reject_payment_if_waiting exception: {e}")
+        return False
+
+
+def get_waiting_payments(limit: int = 20):
+    """Daftar transaksi yang sedang menunggu verifikasi admin."""
+    try:
+        with get_connection() as conn:
+            rows = conn.execute(
+                """SELECT p.*, u.username, u.full_name
+                   FROM payments p
+                   LEFT JOIN users u ON u.id = p.user_id
+                   WHERE p.status = 'waiting_verification'
+                   ORDER BY p.id ASC
+                   LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+    except Exception as e:
+        logger.error(f"[DB] get_waiting_payments exception: {e}")
+        return []
 
 
 def get_payment(order_id: str):
@@ -905,11 +1057,18 @@ def get_payment_stats():
             total = conn.execute("SELECT COUNT(*) as c FROM payments").fetchone()["c"]
             completed = conn.execute("SELECT COUNT(*) as c FROM payments WHERE status = 'completed'").fetchone()["c"]
             pending = conn.execute("SELECT COUNT(*) as c FROM payments WHERE status = 'pending'").fetchone()["c"]
+            waiting = conn.execute("SELECT COUNT(*) as c FROM payments WHERE status = 'waiting_verification'").fetchone()["c"]
             income = conn.execute("SELECT SUM(amount) as s FROM payments WHERE status = 'completed'").fetchone()["s"] or 0
-            return {"total": total, "completed": completed, "pending": pending, "income": income}
+            return {
+                "total": total,
+                "completed": completed,
+                "pending": pending,
+                "waiting": waiting,
+                "income": income,
+            }
     except Exception as e:
         logger.error(f"[DB] Get payment stats exception: {e}")
-        return {"total": 0, "completed": 0, "pending": 0, "income": 0}
+        return {"total": 0, "completed": 0, "pending": 0, "waiting": 0, "income": 0}
 
 
 MAINTENANCE_FILE = "maintenance_mode.json"

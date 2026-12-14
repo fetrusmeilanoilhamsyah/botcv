@@ -141,6 +141,8 @@ async def cmd_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         top3_lines.append(f"  {idx}. {name} — {u['usage_count']}x")
     top3_block = "\n".join(top3_lines) if top3_lines else "  Belum ada data."
 
+    waiting_count = pay.get("waiting", 0)
+
     # ── Rakitan pesan ────
     msg = (
         f"<b>[ STATISTIK BOT ]</b>\n"
@@ -154,6 +156,7 @@ async def cmd_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>[ PEMBAYARAN QRIS ]</b>\n"
         f"• Total Transaksi : {pay['total']}x\n"
         f"• Transaksi Sukses : {pay['completed']}x\n"
+        f"• Menunggu Verifikasi : {waiting_count}x\n"
         f"• Transaksi Pending : {pay['pending']}x\n"
         f"• Total Omset : {_fmt_rp(pay['income'])}\n\n"
         f"<b>[ KESEHATAN SERVER ]</b>\n"

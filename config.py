@@ -41,6 +41,13 @@ ERROR_ALERT_COOLDOWN = 60  # detik
 THREAD_POOL_WORKERS = 8
 THREAD_POOL_TIMEOUT = 300  # 5 menit
 
+# ── QRIS Manual Dinamis (DANA Bisnis / Merchant QRIS + 1-Klik Approve Admin) ─
+MANUAL_QRIS_ENABLED        = os.getenv("MANUAL_QRIS_ENABLED", "false").lower() == "true"
+MANUAL_QRIS_STATIC         = os.getenv("MANUAL_QRIS_STATIC", "").strip()
+MANUAL_QRIS_MERCHANT       = os.getenv("MANUAL_QRIS_MERCHANT", "").strip()
+MANUAL_QRIS_EXPIRE_MINUTES = int(os.getenv("MANUAL_QRIS_EXPIRE_MINUTES", "10"))
+MANUAL_QRIS_UNIQUE_CODE    = os.getenv("MANUAL_QRIS_UNIQUE_CODE", "true").lower() == "true"
+
 # ── Webhook security ─────────────────────────────────────────────────────────
 # Set PAKASIR_WEBHOOK_SECRET di .env untuk verifikasi HMAC signature.
 # Generate: python3 -c "import secrets; print(secrets.token_hex(32))"

@@ -120,6 +120,7 @@ class AsyncDB:
         qr_chat_id: int = None,
         qr_message_id: int = None,
         txn_id: str = None,
+        payment_method: str = "qris",
     ) -> bool:
         return await _run(
             db.create_payment,
@@ -132,7 +133,29 @@ class AsyncDB:
             qr_chat_id=qr_chat_id,
             qr_message_id=qr_message_id,
             txn_id=txn_id,
+            payment_method=payment_method,
         )
+
+    async def allocate_unique_amount(self, base_amount: int, min_code: int = 1, max_code: int = 99) -> int:
+        return await _run(db.allocate_unique_amount, base_amount, min_code, max_code)
+
+    async def update_payment_qr_message(self, order_id: str, qr_chat_id: int, qr_message_id: int) -> bool:
+        return await _run(db.update_payment_qr_message, order_id, qr_chat_id, qr_message_id)
+
+    async def get_latest_pending_manual_payment(self, user_id: int):
+        return await _run(db.get_latest_pending_manual_payment, user_id)
+
+    async def mark_payment_waiting_verification(self, order_id: str, user_id: int, proof_ref: str = None) -> bool:
+        return await _run(db.mark_payment_waiting_verification, order_id, user_id, proof_ref)
+
+    async def approve_payment_if_waiting(self, order_id: str, completed_at: str = None) -> bool:
+        return await _run(db.approve_payment_if_waiting, order_id, completed_at)
+
+    async def reject_payment_if_waiting(self, order_id: str) -> bool:
+        return await _run(db.reject_payment_if_waiting, order_id)
+
+    async def get_waiting_payments(self, limit: int = 20):
+        return await _run(db.get_waiting_payments, limit)
 
     async def get_payment(self, order_id: str):
         return await _run(db.get_payment, order_id)

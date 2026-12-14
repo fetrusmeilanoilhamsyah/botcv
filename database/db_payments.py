@@ -3,6 +3,13 @@ database/db_payments.py - Re-export payment functions dari db.py
 """
 from database.db import (
     create_payment,
+    allocate_unique_amount,
+    update_payment_qr_message,
+    get_latest_pending_manual_payment,
+    mark_payment_waiting_verification,
+    approve_payment_if_waiting,
+    reject_payment_if_waiting,
+    get_waiting_payments,
     get_payment,
     get_user_payments,
     update_payment_status,
@@ -14,6 +21,13 @@ from database.db import (
 
 __all__ = [
     "create_payment",
+    "allocate_unique_amount",
+    "update_payment_qr_message",
+    "get_latest_pending_manual_payment",
+    "mark_payment_waiting_verification",
+    "approve_payment_if_waiting",
+    "reject_payment_if_waiting",
+    "get_waiting_payments",
     "get_payment",
     "get_user_payments",
     "update_payment_status",

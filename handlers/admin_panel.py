@@ -48,6 +48,9 @@ async def cmd_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("KELOLA VIP", callback_data="admin_vip_manage", style="primary")
         ],
         [
+            InlineKeyboardButton("ANTRIAN VERIFIKASI VIP", callback_data="admin_pending_vip", style="success")
+        ],
+        [
             InlineKeyboardButton(mt_btn_text, callback_data="admin_toggle_mt", style="danger" if not is_maintenance_mode() else "primary")
         ],
         [
@@ -146,6 +149,11 @@ async def handle_admin_panel_callback(update: Update, context: ContextTypes.DEFA
             [InlineKeyboardButton("KEMBALI", callback_data="admin_panel_menu", style="danger")]
         ])
         await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+    elif data == "admin_pending_vip":
+        await query.answer()
+        from handlers.vip_pakasir import cmd_pending_vip
+        await cmd_pending_vip(update, context)
 
     elif data == "admin_toggle_mt":
         from database.db import is_maintenance_mode, set_maintenance_mode

@@ -31,6 +31,7 @@ from config import (
     SESSION_STUCK_TIMEOUT,
     HEALTH_PORT,       # FIX: import dari config agar konsisten
     LOCAL_BOT_API_PORT,
+    MANUAL_QRIS_EXPIRE_MINUTES,
 )
 from database import db
 from database.db_async import adb
@@ -171,20 +172,29 @@ from handlers.addnum import (
     S2 as ADDNUM_S2,
 )
 
-# ── VIP handler (Pakasir auto-fallback) ───────────────────────────────────────
+# ── VIP handler (QRIS Manual Dinamis + Pakasir auto-fallback) ─────────────────
 VIP_PAKASIR_MODE = False
+VIP_PROOF_STATE = "VIP_WAIT_PROOF"
 try:
     from handlers.vip_pakasir import (
         cmd_vip,
+        cmd_pending_vip,
         handle_buy_vip,
         handle_check_payment,
         handle_cancel_payment,
         handle_vip_history,
+        handle_submit_proof_start,
+        handle_cancel_proof_input,
+        handle_vip_proof_upload,
+        handle_vip_proof_text,
+        handle_admin_approve_payment,
+        handle_admin_reject_payment,
+        VIP_PROOF_STATE,
     )
     VIP_PAKASIR_MODE = True
 except ImportError as e:
     from handlers.vip import cmd_vip  # noqa: F811
-    print(f"VIP Pakasir tidak tersedia, fallback ke handler manual: {e}")
+    print(f"VIP QRIS tidak tersedia, fallback ke handler manual: {e}")
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 os.makedirs("logs", exist_ok=True)
@@ -435,7 +445,7 @@ async def text_router(update: Update, context):
     text = (update.message.text or "").strip().lower()
 
     # "selesai" / "done" sebagai teks biasa (bukan /done command)
-    if text in ("selesai", "done") and state not in (BROADCAST_STATE, MEDIA_BROADCAST_STATE):
+    if text in ("selesai", "done") and state not in (BROADCAST_STATE, MEDIA_BROADCAST_STATE, VIP_PROOF_STATE):
         await done_router(update, context)
         return
 
@@ -474,6 +484,8 @@ async def text_router(update: Update, context):
         ADDNUM_S2:        handle_addnum_label_text,
         REDEEM_STATE:     handle_redeem_text,
     }
+    if VIP_PAKASIR_MODE:
+        route[VIP_PROOF_STATE] = handle_vip_proof_text
     handler = route.get(state)
     if handler:
         await handler(update, context)
@@ -485,9 +497,20 @@ async def file_router(update: Update, context):
     user_id = update.effective_user.id
     sess = db.get_session(user_id)
     if not sess:
+        # Jika user langsung kirim foto/gambar bukti bayar tanpa klik tombol dulu
+        if VIP_PAKASIR_MODE and (
+            update.message.photo
+            or (update.message.document and (update.message.document.mime_type or "").startswith("image/"))
+        ):
+            pending_manual = await adb.get_latest_pending_manual_payment(user_id)
+            if pending_manual:
+                await handle_vip_proof_upload(update, context, fallback_order_id=pending_manual["order_id"])
         return
 
     state = sess.get("state")
+    if VIP_PAKASIR_MODE and state == VIP_PROOF_STATE:
+        await handle_vip_proof_upload(update, context)
+        return
     is_doc = bool(update.message.document)
 
     doc_states = {
@@ -845,13 +868,22 @@ async def _job_notify_expiry(context):
 
 
 async def job_expire_pending_payments(context):
-    """Expire QRIS payment yang sudah > 5 menit, hapus pesan QR, dan beritahu user."""
+    """Expire QRIS payment yang sudah melewati batas waktu (default 10 menit), hapus pesan QR, dan beritahu user."""
     try:
-        expired_payments = await adb.get_and_expire_old_pending_payments(minutes=5)
+        expire_minutes = MANUAL_QRIS_EXPIRE_MINUTES
+        expired_payments = await adb.get_and_expire_old_pending_payments(minutes=expire_minutes)
         
         if expired_payments:
             logger.info("[Job] expire_pending_payments: memproses %d transaksi kedaluwarsa", len(expired_payments))
             for p in expired_payments:
+                # Bersihkan session upload bukti jika user sedang berada di state VIP_PROOF_STATE
+                try:
+                    user_sess = db.get_session(p["user_id"])
+                    if user_sess and user_sess.get("state") == VIP_PROOF_STATE:
+                        db.clear_session(p["user_id"])
+                except Exception:
+                    pass
+
                 # 1. Hapus pesan QR di Telegram
                 qr_chat_id = p.get("qr_chat_id")
                 qr_message_id = p.get("qr_message_id")
@@ -866,7 +898,7 @@ async def job_expire_pending_payments(context):
                 try:
                     text_msg = (
                         f"⏰ <b>Pembayaran Kedaluwarsa!</b>\n\n"
-                        f"Batas waktu pembayaran QRIS selama 5 menit telah habis.\n"
+                        f"Batas waktu pembayaran QRIS selama {expire_minutes} menit telah habis.\n"
                         f"Order ID: <code>{p['order_id']}</code>\n\n"
                         f"Jika Anda masih ingin membeli VIP, silakan gunakan perintah /vip kembali."
                     )
@@ -1049,10 +1081,15 @@ def main():
     app.add_handler(CallbackQueryHandler(rate_limiter(handle_addnum_done), pattern="^addnum_done$"))
 
     if VIP_PAKASIR_MODE:
-        app.add_handler(CallbackQueryHandler(rate_limiter(handle_buy_vip),         pattern="^buy_vip_"))
-        app.add_handler(CallbackQueryHandler(rate_limiter(handle_check_payment),   pattern="^check_payment_"))
-        app.add_handler(CallbackQueryHandler(rate_limiter(handle_cancel_payment),  pattern="^cancel_payment_"))
-        app.add_handler(CallbackQueryHandler(rate_limiter(handle_vip_history),     pattern="^vip_history$"))
+        app.add_handler(CommandHandler("pendingvip",                                    rate_limiter(cmd_pending_vip)))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_buy_vip),              pattern="^buy_vip_"))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_check_payment),        pattern="^check_payment_"))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_cancel_payment),       pattern="^cancel_payment_"))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_vip_history),          pattern="^vip_history$"))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_submit_proof_start),   pattern="^submit_proof_"))
+        app.add_handler(CallbackQueryHandler(light_rate_limiter(handle_cancel_proof_input), pattern="^cancel_proof_"))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_admin_approve_payment), pattern="^vip_admin_approve_"))
+        app.add_handler(CallbackQueryHandler(rate_limiter(handle_admin_reject_payment),  pattern="^vip_admin_reject_"))
 
     # ── Message handlers ──
     app.add_handler(MessageHandler(
