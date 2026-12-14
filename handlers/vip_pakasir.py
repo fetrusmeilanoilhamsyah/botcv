@@ -1,5 +1,5 @@
 """
-handlers/vip_pakasir.py - Handler VIP dengan QRIS Dinamis (DANA Bisnis / Manual 1-Klik Approve) & Pakasir fallback
+handlers/vip_pakasir.py - Handler VIP dengan QRIS Dinamis (Kode Unik + Konfirmasi 1-Klik Admin) & Pakasir fallback
 """
 import html
 import io
@@ -18,16 +18,12 @@ from config import (
     MANUAL_QRIS_STATIC,
     MANUAL_QRIS_UNIQUE_CODE,
 )
-from database import db
 from database.db_async import adb
 from middleware.auth import require_admin
 
 logger = logging.getLogger(__name__)
 
 _JAKARTA_TZ = timezone(timedelta(hours=7))
-
-# State session saat user diminta mengirim screenshot bukti transfer
-VIP_PROOF_STATE = "VIP_WAIT_PROOF"
 
 # --- Dependency checks ---
 try:
@@ -132,23 +128,20 @@ def _format_user_label(user_id: int, username: str = "", full_name: str = "") ->
     return f"<b>{safe_name}</b> (tanpa username)"
 
 
-def _build_admin_verify_caption(payment: dict, user_label: str, time_wib: str) -> str:
+def _build_admin_verify_text(payment: dict, user_label: str, time_wib: str) -> str:
     pkg = _get_package(payment["package_days"])
     pkg_label = pkg["label"] if pkg else f"{payment['package_days']} Hari"
-    base_price = pkg["price"] if pkg else payment["amount"]
-    unique_code = payment["amount"] - base_price
-    unique_line = f"• Kode Unik : <code>+{unique_code}</code>\n" if unique_code > 0 else ""
+    amount = int(payment["amount"])
 
     return (
-        f"<b>[ VERIFIKASI PEMBAYARAN VIP ]</b>\n"
-        f"<blockquote>• Order ID  : <code>{html.escape(payment['order_id'])}</code>\n"
-        f"• Pembeli   : {user_label}\n"
-        f"• User ID   : <code>{payment['user_id']}</code>\n"
-        f"• Paket     : <b>{pkg_label}</b>\n"
-        f"{unique_line}"
-        f"• <b>Total TF  : <code>{_fmt_price(payment['amount'])}</code></b>\n"
-        f"• Waktu     : <code>{time_wib}</code></blockquote>\n"
-        f"Cocokkan nominal <b>{_fmt_price(payment['amount'])}</b> di mutasi QRIS, lalu klik tombol di bawah:"
+        f"<b>[ KONFIRMASI BAYAR VIP ]</b>\n"
+        f"<blockquote>• Order ID : <code>{html.escape(payment['order_id'])}</code>\n"
+        f"• Pembeli  : {user_label}\n"
+        f"• User ID  : <code>{payment['user_id']}</code>\n"
+        f"• Paket    : <b>{pkg_label}</b>\n"
+        f"• Total    : <b>{_fmt_price(amount)}</b> (<code>{amount}</code>)\n"
+        f"• Waktu    : <code>{time_wib}</code></blockquote>\n"
+        f"Cek mutasi QRIS untuk nominal <b>{_fmt_price(amount)}</b>, lalu pilih aksi:"
     )
 
 
@@ -201,12 +194,10 @@ async def cmd_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Info pembayaran
     if MANUAL_QRIS_MODE:
-        unique_note = " + kode unik" if MANUAL_QRIS_UNIQUE_CODE else ""
         info = (
             f"<b>Metode Pembayaran:</b> QRIS ({html.escape(MERCHANT_NAME)})\n\n"
-            f"Pilih paket di bawah untuk mendapatkan kode QRIS otomatis (nominal{unique_note} terisi otomatis). "
-            f"Setelah bayar, kirim bukti transfer di bot untuk aktivasi VIP.\n"
-            f"Atau tukar kode promo melalui tombol <b>TUKAR KODE PROMO</b> di bawah."
+            f"Pilih paket di bawah untuk mendapatkan QRIS. Setelah transfer, tekan tombol <b>SUDAH BAYAR</b>.\n"
+            f"Atau tukar kode promo melalui tombol <b>TUKAR KODE PROMO</b>."
         )
     elif PAKASIR_QRIS_MODE:
         mode = "SANDBOX" if PAKASIR_SANDBOX else "QRIS Otomatis"
@@ -300,11 +291,10 @@ async def handle_buy_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         await query.edit_message_text(
             f"<b>[ MENUNGGU VERIFIKASI ADMIN ]</b>\n"
-            f"Bukti pembayaran Anda sebelumnya sedang dalam proses verifikasi admin.\n\n"
-            f"<blockquote>• Paket : <b>{label_w}</b>\n"
-            f"• Total : <code>{_fmt_price(waiting['amount'])}</code>\n"
-            f"• Order : <code>{waiting['order_id']}</code></blockquote>\n"
-            f"VIP akan aktif otomatis segera setelah admin menyetujui pembayaran tersebut.",
+            f"<blockquote>• Paket    : <b>{label_w}</b>\n"
+            f"• Total    : Rp <code>{int(waiting['amount'])}</code>\n"
+            f"• Order ID : <code>{waiting['order_id']}</code></blockquote>\n"
+            f"Pembayaran Anda sedang dicek admin. VIP aktif otomatis setelah disetujui.",
             parse_mode="HTML",
             reply_markup=kb_waiting,
         )
@@ -316,27 +306,26 @@ async def handle_buy_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         label_pending = pkg_pending["label"] if pkg_pending else f"{pending['package_days']} hari"
         if pending.get("payment_method") == "qris_manual" or MANUAL_QRIS_MODE:
             kb_existing = InlineKeyboardMarkup([
-                [InlineKeyboardButton("SUDAH BAYAR / KIRIM BUKTI", callback_data=f"submit_proof_{pending['order_id']}", style="success")],
-                [InlineKeyboardButton("BATALKAN & BUAT BARU", callback_data=f"cancel_payment_{pending['order_id']}", style="danger")],
+                [InlineKeyboardButton("SUDAH BAYAR", callback_data=f"confirm_paid_{pending['order_id']}", style="success")],
+                [InlineKeyboardButton("BATALKAN", callback_data=f"cancel_payment_{pending['order_id']}", style="danger")],
             ])
         else:
             kb_existing = InlineKeyboardMarkup([
                 [InlineKeyboardButton("CEK STATUS PEMBAYARAN", callback_data=f"check_payment_{pending['order_id']}", style="success")],
-                [InlineKeyboardButton("BATALKAN & BUAT BARU", callback_data=f"cancel_payment_{pending['order_id']}", style="danger")],
+                [InlineKeyboardButton("BATALKAN", callback_data=f"cancel_payment_{pending['order_id']}", style="danger")],
             ])
         await query.edit_message_text(
             f"<b>[ TRANSAKSI TERTUNDA ]</b>\n"
-            f"Kamu masih memiliki pembayaran yang belum selesai.\n\n"
-            f"<blockquote>• Paket: <b>{label_pending}</b>\n"
-            f"• Total: <code>{_fmt_price(pending['amount'])}</code>\n"
-            f"• Order: <code>{pending['order_id']}</code></blockquote>\n"
-            f"Selesaikan & kirim bukti pembayaran tersebut, atau batalkan untuk membuat transaksi baru.",
+            f"<blockquote>• Paket    : <b>{label_pending}</b>\n"
+            f"• Total    : Rp <code>{int(pending['amount'])}</code>\n"
+            f"• Order ID : <code>{pending['order_id']}</code></blockquote>\n"
+            f"Tekan <b>SUDAH BAYAR</b> jika sudah transfer, atau <b>BATALKAN</b> untuk buat baru.",
             parse_mode="HTML",
             reply_markup=kb_existing,
         )
         return
 
-    # ── Branch 1: QRIS Manual Dinamis (DANA Bisnis + Kode Unik + 1-Klik Approve) ─
+    # ── Branch 1: QRIS Manual Dinamis (Kode Unik + Tombol Sudah Bayar) ───────
     if MANUAL_QRIS_MODE:
         await _create_manual_qris_order(query, context, user, package, days)
         return
@@ -359,8 +348,6 @@ async def _create_manual_qris_order(query, context, user, package: dict, days: i
     else:
         total_amount = base_price
 
-    unique_code = total_amount - base_price
-
     try:
         qr_string = generate_dynamic_qris(MANUAL_QRIS_STATIC, total_amount)
     except Exception as exc:
@@ -370,7 +357,6 @@ async def _create_manual_qris_order(query, context, user, package: dict, days: i
 
     exp_dt_jakarta = datetime.now(_JAKARTA_TZ) + timedelta(minutes=MANUAL_QRIS_EXPIRE_MINUTES)
     exp_iso = exp_dt_jakarta.isoformat()
-    exp_text = f"{exp_dt_jakarta.strftime('%d/%m/%Y %H:%M')} WIB ({MANUAL_QRIS_EXPIRE_MINUTES} Menit)"
 
     saved = await adb.create_payment(
         user_id=user.id,
@@ -387,28 +373,17 @@ async def _create_manual_qris_order(query, context, user, package: dict, days: i
         await msg.edit_text("Error menyimpan data transaksi. Silakan coba lagi.")
         return
 
-    unique_line = (
-        f"• Harga     : <code>{_fmt_price(base_price)}</code>\n"
-        f"• Kode Unik : <code>+{unique_code}</code>\n"
-        if unique_code > 0 else ""
-    )
-
+    # Tampilan bersih & mudah diakses: hanya Nama QRIS, Total (ketuk untuk salin), Order ID
     caption = (
-        f"<b>[ PEMBAYARAN QRIS VIP ]</b>\n"
-        f"<blockquote>• Merchant  : <b>{html.escape(MERCHANT_NAME)}</b>\n"
-        f"• Paket     : <b>{package['label']}</b>\n"
-        f"{unique_line}"
-        f"• <b>Total Bayar: <code>{_fmt_price(total_amount)}</code></b>\n"
-        f"• Batas     : <code>{exp_text}</code>\n"
-        f"• Order ID  : <code>{order_id}</code></blockquote>\n"
-        f"<b>Cara Bayar:</b>\n"
-        f"1. Scan QRIS di atas via DANA / GoPay / OVO / ShopeePay / Mobile Banking (nominal <b>{_fmt_price(total_amount)}</b> terisi otomatis).\n"
-        f"2. Setelah transfer berhasil, klik <b>SUDAH BAYAR / KIRIM BUKTI</b> lalu kirim screenshot bukti transfer di chat ini."
+        f"<b>[ PEMBAYARAN QRIS ]</b>\n"
+        f"<blockquote>• Nama QRIS : <b>{html.escape(MERCHANT_NAME)}</b>\n"
+        f"• Total     : Rp <code>{total_amount}</code>\n"
+        f"• Order ID  : <code>{order_id}</code></blockquote>"
     )
 
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("SUDAH BAYAR / KIRIM BUKTI", callback_data=f"submit_proof_{order_id}", style="success")],
-        [InlineKeyboardButton("BATALKAN PEMBAYARAN", callback_data=f"cancel_payment_{order_id}", style="danger")],
+        [InlineKeyboardButton("SUDAH BAYAR", callback_data=f"confirm_paid_{order_id}", style="success")],
+        [InlineKeyboardButton("BATALKAN", callback_data=f"cancel_payment_{order_id}", style="danger")],
     ])
 
     qr_chat_id, qr_message_id = await _send_qr_photo_or_fallback(
@@ -530,14 +505,20 @@ async def _send_qr_photo_or_fallback(bot, user_id: int, loading_msg, qr_string: 
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Callback: submit_proof_{order_id} & cancel_proof_{order_id}
+# Callback: confirm_paid_{order_id} (Tombol "SUDAH BAYAR" — tanpa upload media)
 # ──────────────────────────────────────────────────────────────────────────────
 
-async def handle_submit_proof_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Minta pembeli mengirim screenshot/foto bukti transfer untuk diverifikasi admin."""
+async def handle_confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    User klik tombol SUDAH BAYAR -> langsung pindahkan order ke waiting_verification
+    dan kirim notifikasi teks ringan ke admin (0 upload media, 0 byte disk VPS).
+    """
     query = update.callback_query
     user = query.from_user
-    order_id = query.data.removeprefix("submit_proof_")
+    chat_id = query.message.chat_id
+    order_id = query.data.removeprefix("confirm_paid_")
+
+    await adb.upsert_user(user.id, user.username or "", user.full_name or "")
 
     payment = await adb.get_payment(order_id)
     if not payment:
@@ -550,163 +531,39 @@ async def handle_submit_proof_start(update: Update, context: ContextTypes.DEFAUL
 
     status = payment["status"]
     if status == "waiting_verification":
-        await query.answer("Bukti pembayaran sudah dikirim. Mohon tunggu verifikasi admin.", show_alert=True)
+        await query.answer("Konfirmasi sudah dikirim. Mohon tunggu verifikasi admin.", show_alert=True)
         return
     if status == "completed":
         await query.answer("Pembayaran ini sudah selesai dan VIP sudah aktif!", show_alert=True)
         return
     if status != "pending":
-        await query.answer(f"Pembayaran berstatus '{status}', tidak dapat mengirim bukti.", show_alert=True)
+        await query.answer(f"Pembayaran sudah berstatus '{status}'.", show_alert=True)
+        await _delete_qr_message(context.bot, payment)
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         return
 
-    await query.answer()
+    # ATOMIC: pending -> waiting_verification (tidak akan ter-expire saat menunggu admin)
+    marked = await adb.mark_payment_waiting_verification(order_id, user.id, proof_ref=None)
+    if not marked:
+        await query.answer("Batas waktu pembayaran sudah habis. Silakan buat order baru di /vip.", show_alert=True)
+        return
 
-    kb_cancel_prompt = InlineKeyboardMarkup([
-        [InlineKeyboardButton("BATAL KIRIM BUKTI", callback_data=f"cancel_proof_{order_id}", style="danger")]
-    ])
+    await query.answer("Konfirmasi diterima! Sedang dicek admin.")
 
-    prompt_msg = await context.bot.send_message(
-        chat_id=user.id,
-        text=(
-            f"<b>[ KIRIM BUKTI PEMBAYARAN ]</b>\n"
-            f"<blockquote>• Order ID : <code>{order_id}</code>\n"
-            f"• Nominal  : <code>{_fmt_price(payment['amount'])}</code></blockquote>\n"
-            f"Silakan kirim <b>foto / screenshot bukti transfer</b> Anda sekarang di chat ini."
-        ),
-        parse_mode="HTML",
-        reply_markup=kb_cancel_prompt,
-    )
-
-    adb.set_session(
-        user.id,
-        VIP_PROOF_STATE,
-        {
-            "order_id": order_id,
-            "prompt_chat_id": prompt_msg.chat_id,
-            "prompt_message_id": prompt_msg.message_id,
-        },
-    )
-
-
-async def handle_cancel_proof_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Keluar dari mode input bukti bayar tanpa membatalkan order."""
-    query = update.callback_query
-    user = query.from_user
-    await query.answer("Pengiriman bukti dibatalkan.")
-
-    sess = adb.get_session(user.id)
-    if sess and sess.get("state") == VIP_PROOF_STATE:
-        adb.clear_session(user.id)
-
+    # Hapus pesan QR lama agar chat bersih
+    await _delete_qr_message(context.bot, payment)
     try:
         await query.message.delete()
     except Exception:
         pass
 
-
-async def handle_vip_proof_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Jika user mengirim teks saat sedang diminta foto bukti pembayaran."""
-    if not update.message:
-        return
-    user = update.effective_user
-    sess = adb.get_session(user.id)
-    order_id = (sess.get("data") or {}).get("order_id", "") if sess else ""
-
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("BATAL KIRIM BUKTI", callback_data=f"cancel_proof_{order_id}", style="danger")]
-    ])
-    await update.message.reply_text(
-        "Mohon kirim <b>foto / screenshot bukti transfer</b> (bukan teks biasa).\n"
-        "Atau klik tombol di bawah untuk membatalkan.",
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
-
-
-async def handle_vip_proof_upload(update: Update, context: ContextTypes.DEFAULT_TYPE, fallback_order_id: str = None):
-    """
-    Terima foto/dokumen gambar bukti transfer dari pembeli.
-    TIDAK menyimpan file ke disk VPS — hanya meneruskan Telegram file_id ke admin.
-    """
-    msg = update.message
-    if not msg:
-        return
-
-    user = update.effective_user
-    await adb.upsert_user(user.id, user.username or "", user.full_name or "")
-
-    sess = adb.get_session(user.id)
-    sess_data = (sess.get("data") or {}) if (sess and sess.get("state") == VIP_PROOF_STATE) else {}
-    order_id = fallback_order_id or sess_data.get("order_id")
-
-    if not order_id:
-        return
-
-    # Validasi media: foto atau dokumen gambar
-    media_type = None
-    file_id = None
-    if msg.photo:
-        media_type = "photo"
-        file_id = msg.photo[-1].file_id
-    elif msg.document and (msg.document.mime_type or "").startswith("image/"):
-        media_type = "document"
-        file_id = msg.document.file_id
-    else:
-        await msg.reply_text(
-            "Format tidak didukung. Mohon kirim <b>foto / screenshot bukti transfer</b> (JPG/PNG).",
-            parse_mode="HTML",
-        )
-        return
-
-    payment = await adb.get_payment(order_id)
-    if not payment or payment["user_id"] != user.id:
-        adb.clear_session(user.id)
-        await msg.reply_text("Data pembayaran tidak ditemukan. Ketik /vip untuk memulai ulang.")
-        return
-
-    if payment["status"] == "waiting_verification":
-        adb.clear_session(user.id)
-        await msg.reply_text("Bukti pembayaran untuk order ini sudah diterima sebelumnya. Mohon tunggu verifikasi admin.")
-        return
-
-    if payment["status"] != "pending":
-        adb.clear_session(user.id)
-        await msg.reply_text(
-            f"<b>[ PEMBAYARAN TIDAK AKTIF ]</b>\n"
-            f"Order <code>{order_id}</code> sudah berstatus <b>{payment['status']}</b>.\n"
-            f"Jika Anda sudah terlanjur transfer, hubungi {ADMIN_CONTACT} dengan menyertakan Order ID dan bukti transfer.",
-            parse_mode="HTML",
-        )
-        return
-
-    # ATOMIC: pending -> waiting_verification (mencegah ter-expire saat admin memeriksa)
-    proof_ref = f"{media_type}:{file_id}"
-    marked = await adb.mark_payment_waiting_verification(order_id, user.id, proof_ref=proof_ref)
-    if not marked:
-        adb.clear_session(user.id)
-        await msg.reply_text(
-            f"Waktu pembayaran untuk Order <code>{order_id}</code> baru saja habis.\n"
-            f"Jika Anda sudah terlanjur transfer, hubungi {ADMIN_CONTACT} dengan menyertakan Order ID ini.",
-            parse_mode="HTML",
-        )
-        return
-
-    # Bersihkan session, pesan prompt, dan pesan QR lama
-    adb.clear_session(user.id)
-    if sess_data.get("prompt_chat_id") and sess_data.get("prompt_message_id"):
-        try:
-            await context.bot.delete_message(
-                chat_id=sess_data["prompt_chat_id"],
-                message_id=sess_data["prompt_message_id"],
-            )
-        except Exception:
-            pass
-    await _delete_qr_message(context.bot, payment)
-
-    # Teruskan bukti ke seluruh admin (0 byte disk VPS — pakai file_id Telegram langsung)
+    # Kirim notifikasi teks ringan ke semua admin (1 klik Approve / Tolak)
     time_wib = datetime.now(_JAKARTA_TZ).strftime("%d/%m/%Y %H:%M WIB")
     user_label = _format_user_label(user.id, user.username or "", user.full_name or "")
-    admin_caption = _build_admin_verify_caption(payment, user_label, time_wib)
+    admin_text = _build_admin_verify_text(payment, user_label, time_wib)
     admin_kb = _build_admin_verify_kb(order_id)
 
     sent_to_admin = 0
@@ -714,40 +571,31 @@ async def handle_vip_proof_upload(update: Update, context: ContextTypes.DEFAULT_
         if not admin_id:
             continue
         try:
-            if media_type == "photo":
-                await context.bot.send_photo(
-                    chat_id=admin_id,
-                    photo=file_id,
-                    caption=admin_caption,
-                    parse_mode="HTML",
-                    reply_markup=admin_kb,
-                )
-            else:
-                await context.bot.send_document(
-                    chat_id=admin_id,
-                    document=file_id,
-                    caption=admin_caption,
-                    parse_mode="HTML",
-                    reply_markup=admin_kb,
-                )
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=admin_text,
+                parse_mode="HTML",
+                reply_markup=admin_kb,
+            )
             sent_to_admin += 1
         except Exception as exc:
-            logger.error("[VIP] Gagal kirim bukti bayar %s ke admin %s: %s", order_id, admin_id, exc)
+            logger.error("[VIP] Gagal kirim notif konfirmasi %s ke admin %s: %s", order_id, admin_id, exc)
 
     if sent_to_admin == 0:
-        logger.error("[VIP] Tidak ada admin yang berhasil menerima bukti untuk order %s!", order_id)
+        logger.error("[VIP] Tidak ada admin yang berhasil menerima konfirmasi order %s!", order_id)
 
     pkg = _get_package(payment["package_days"])
     pkg_label = pkg["label"] if pkg else f"{payment['package_days']} Hari"
 
-    await msg.reply_text(
-        f"<b>[ BUKTI PEMBAYARAN DITERIMA ]</b>\n"
-        f"<blockquote>• Order ID : <code>{order_id}</code>\n"
-        f"• Paket    : <b>{pkg_label}</b>\n"
-        f"• Nominal  : <code>{_fmt_price(payment['amount'])}</code>\n"
-        f"• Status   : <b>Menunggu Verifikasi Admin</b></blockquote>\n"
-        f"Terima kasih! Bukti transfer Anda telah diteruskan ke admin. "
-        f"Paket VIP akan aktif otomatis segera setelah diverifikasi.",
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"<b>[ MENUNGGU VERIFIKASI ]</b>\n"
+            f"<blockquote>• Paket    : <b>{pkg_label}</b>\n"
+            f"• Total    : Rp <code>{int(payment['amount'])}</code>\n"
+            f"• Order ID : <code>{order_id}</code></blockquote>\n"
+            f"Konfirmasi pembayaran diterima. VIP akan aktif otomatis setelah dicek admin."
+        ),
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("KEMBALI KE MENU", callback_data="back_to_start", style="primary")]
@@ -876,9 +724,9 @@ async def handle_admin_reject_payment(update: Update, context: ContextTypes.DEFA
             text=(
                 f"<b>[ PEMBAYARAN DITOLAK ]</b>\n"
                 f"<blockquote>• Order ID : <code>{order_id}</code>\n"
-                f"• Nominal  : <code>{_fmt_price(payment['amount'])}</code></blockquote>\n"
-                f"Bukti pembayaran Anda belum dapat diverifikasi (dana belum masuk atau nominal tidak sesuai).\n"
-                f"Jika merasa sudah transfer, silakan hubungi {ADMIN_CONTACT} dengan menyertakan Order ID di atas."
+                f"• Total    : Rp <code>{int(payment['amount'])}</code></blockquote>\n"
+                f"Dana belum terdeteksi masuk atau nominal tidak sesuai.\n"
+                f"Jika sudah transfer, hubungi {ADMIN_CONTACT} dengan menyertakan Order ID di atas."
             ),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
@@ -898,7 +746,7 @@ async def handle_admin_reject_payment(update: Update, context: ContextTypes.DEFA
 
 
 async def _finalize_admin_message(query, status_footer: str):
-    """Perbarui caption/teks pesan verifikasi admin dan hapus tombol Approve/Tolak."""
+    """Perbarui teks/caption pesan verifikasi admin dan hapus tombol Approve/Tolak."""
     msg = query.message
     if not msg:
         return
@@ -920,7 +768,7 @@ async def _finalize_admin_message(query, status_footer: str):
 
 
 async def cmd_pending_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Perintah admin /pendingvip untuk melihat ulang semua bukti transfer yang belum diverifikasi."""
+    """Perintah admin /pendingvip untuk melihat ulang semua pembayaran yang menunggu verifikasi."""
     if not await require_admin(update, context):
         return
 
@@ -944,37 +792,9 @@ async def cmd_pending_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for p in waiting_list:
         user_label = _format_user_label(p["user_id"], p.get("username") or "", p.get("full_name") or "")
         created_txt = p.get("created_at") or "-"
-        caption = _build_admin_verify_caption(p, user_label, created_txt)
+        text = _build_admin_verify_text(p, user_label, created_txt)
         kb = _build_admin_verify_kb(p["order_id"])
-
-        proof_ref = p.get("txn_id") or ""
-        try:
-            if proof_ref.startswith("photo:"):
-                await context.bot.send_photo(
-                    chat_id=chat_id,
-                    photo=proof_ref.removeprefix("photo:"),
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-            elif proof_ref.startswith("document:"):
-                await context.bot.send_document(
-                    chat_id=chat_id,
-                    document=proof_ref.removeprefix("document:"),
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                )
-        except Exception as exc:
-            logger.warning("[VIP] Gagal kirim ulang bukti %s di /pendingvip: %s", p["order_id"], exc)
-            await context.bot.send_message(chat_id=chat_id, text=caption, parse_mode="HTML", reply_markup=kb)
+        await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1020,11 +840,11 @@ async def handle_check_payment(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         if payment["status"] == "waiting_verification":
-            await query.answer("Bukti pembayaran sedang diverifikasi admin. Harap tunggu.", show_alert=True)
+            await query.answer("Pembayaran sedang diverifikasi admin. Harap tunggu.", show_alert=True)
             return
 
         if payment.get("payment_method") == "qris_manual" or not PAKASIR_QRIS_MODE:
-            await query.answer("Klik tombol 'SUDAH BAYAR / KIRIM BUKTI' setelah transfer ya.", show_alert=True)
+            await query.answer("Tekan tombol 'SUDAH BAYAR' setelah transfer ya.", show_alert=True)
             return
 
         txn = None
@@ -1106,11 +926,6 @@ async def handle_cancel_payment(update: Update, context: ContextTypes.DEFAULT_TY
             from handlers.start import send_fresh_start_menu
             await send_fresh_start_menu(context.bot, user.id, chat_id, user.first_name or "Kawan")
             return
-
-        # Bersihkan session upload bukti jika sedang aktif untuk order ini
-        sess = adb.get_session(user.id)
-        if sess and sess.get("state") == VIP_PROOF_STATE:
-            adb.clear_session(user.id)
 
         is_manual_order = payment.get("payment_method") == "qris_manual" or not PAKASIR_QRIS_MODE
         txn_id = payment.get("txn_id")
@@ -1212,7 +1027,7 @@ async def handle_vip_history(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def _delete_qr_message(bot, payment: dict):
     """
     Hapus pesan QR lama dari chat user.
-    Dipanggil setelah pembayaran selesai, dibatalkan, atau bukti bayar diupload.
+    Dipanggil setelah pembayaran selesai, dibatalkan, atau dikonfirmasi.
     """
     chat_id    = payment.get("qr_chat_id")
     message_id = payment.get("qr_message_id")
