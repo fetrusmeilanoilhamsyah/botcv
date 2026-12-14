@@ -136,6 +136,34 @@ class AsyncDB:
             payment_method=payment_method,
         )
 
+    async def create_manual_qris_payment_atomic(
+        self,
+        user_id: int,
+        order_id: str,
+        base_amount: int,
+        package_days: int,
+        static_qris: str,
+        expired_at: str = None,
+        use_unique_code: bool = True,
+        min_code: int = 1,
+        max_code: int = 99,
+    ) -> dict:
+        return await _run(
+            db.create_manual_qris_payment_atomic,
+            user_id=user_id,
+            order_id=order_id,
+            base_amount=base_amount,
+            package_days=package_days,
+            static_qris=static_qris,
+            expired_at=expired_at,
+            use_unique_code=use_unique_code,
+            min_code=min_code,
+            max_code=max_code,
+        )
+
+    async def cancel_payment_if_pending(self, order_id: str, user_id: int) -> bool:
+        return await _run(db.cancel_payment_if_pending, order_id, user_id)
+
     async def allocate_unique_amount(self, base_amount: int, min_code: int = 1, max_code: int = 99) -> int:
         return await _run(db.allocate_unique_amount, base_amount, min_code, max_code)
 

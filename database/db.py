@@ -730,6 +730,140 @@ def cleanup_stale_sessions(max_age_hours=24):
 
 
 # ─── PAYMENT FUNCTIONS ────────────────────────────────────────────────────────
+_payment_create_lock = threading.Lock()
+
+
+def create_manual_qris_payment_atomic(
+    user_id: int,
+    order_id: str,
+    base_amount: int,
+    package_days: int,
+    static_qris: str,
+    expired_at: str = None,
+    use_unique_code: bool = True,
+    min_code: int = 1,
+    max_code: int = 99,
+) -> dict:
+    """
+    ATOMIC (Lock + SQLite BEGIN IMMEDIATE):
+    Menutup 2 race condition sekaligus saat pembuatan order QRIS manual:
+    1. Mencegah 1 user membuat 2 order pending/waiting_verification bersamaan (spam klik cepat).
+    2. Mencegah 2 user berbeda mendapat kode unik nominal yang sama di milidetik yang sama.
+
+    Return:
+      {"ok": True,  "order_id": ..., "amount": ..., "qr_string": ...}
+      {"ok": False, "reason": "existing", "existing": dict(row)}
+      {"ok": False, "reason": "qris_error" | "db_error", "error": str}
+    """
+    import random
+    from core.qris import generate_dynamic_qris
+
+    with _payment_create_lock:
+        try:
+            with get_connection() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # 1. Cek order aktif user di dalam transaksi write-locked
+                    existing = conn.execute(
+                        """SELECT * FROM payments
+                           WHERE user_id = ? AND status IN ('pending', 'waiting_verification')
+                           ORDER BY id DESC LIMIT 1""",
+                        (user_id,),
+                    ).fetchone()
+                    if existing:
+                        conn.rollback()
+                        return {"ok": False, "reason": "existing", "existing": dict(existing)}
+
+                    # 2. Alokasi nominal unik di dalam transaksi yang sama (zero collision)
+                    if use_unique_code:
+                        rows = conn.execute(
+                            """SELECT amount FROM payments
+                               WHERE status IN ('pending', 'waiting_verification')
+                                 AND amount BETWEEN ? AND ?""",
+                            (base_amount + min_code, base_amount + 499),
+                        ).fetchall()
+                        used = {int(r["amount"]) for r in rows}
+                        candidates = [
+                            base_amount + c
+                            for c in range(min_code, max_code + 1)
+                            if (base_amount + c) not in used
+                        ]
+                        if not candidates:
+                            candidates = [
+                                base_amount + c
+                                for c in range(max_code + 1, 500)
+                                if (base_amount + c) not in used
+                            ]
+                        total_amount = (
+                            random.choice(candidates)
+                            if candidates
+                            else base_amount + random.randint(min_code, max_code)
+                        )
+                    else:
+                        total_amount = base_amount
+
+                    # 3. Generate QRIS dinamis (< 0.1 ms, pure CPU)
+                    try:
+                        qr_string = generate_dynamic_qris(static_qris, total_amount)
+                    except Exception as exc:
+                        conn.rollback()
+                        logger.error("[DB] generate_dynamic_qris gagal: %s", exc)
+                        return {"ok": False, "reason": "qris_error", "error": str(exc)}
+
+                    # 4. Insert order secara atomik sebelum lock dilepas
+                    conn.execute(
+                        """INSERT INTO payments (
+                               user_id, order_id, amount, package_days,
+                               payment_method, payment_number, expired_at, status,
+                               qr_chat_id, qr_message_id, txn_id
+                           )
+                           VALUES (?, ?, ?, ?, 'qris_manual', ?, ?, 'pending', NULL, NULL, NULL)""",
+                        (user_id, order_id, total_amount, package_days, qr_string, expired_at),
+                    )
+                    conn.commit()
+                    logger.info(
+                        "[DB] Payment created (atomic): %s | amount=%s | user=%s",
+                        order_id, total_amount, user_id,
+                    )
+                    return {
+                        "ok": True,
+                        "order_id": order_id,
+                        "amount": total_amount,
+                        "qr_string": qr_string,
+                    }
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        except Exception as exc:
+            logger.error("[DB] create_manual_qris_payment_atomic exception: %s", exc)
+            return {"ok": False, "reason": "db_error", "error": str(exc)}
+
+
+def cancel_payment_if_pending(order_id: str, user_id: int) -> bool:
+    """
+    ATOMIC: Set status='cancelled' HANYA jika milik user_id dan status masih 'pending'.
+    Mencegah tombol BATALKAN menimpa order yang sudah 'waiting_verification' atau 'completed'.
+    """
+    try:
+        with get_connection() as conn:
+            result = conn.execute(
+                """UPDATE payments
+                   SET status = 'cancelled'
+                   WHERE order_id = ? AND user_id = ? AND status = 'pending'""",
+                (order_id, user_id),
+            )
+            conn.commit()
+            updated = result.rowcount > 0
+            if updated:
+                logger.info("[DB] cancel_payment_if_pending: %s cancelled by user %s", order_id, user_id)
+            else:
+                logger.info("[DB] cancel_payment_if_pending: %s not pending, skip", order_id)
+            return updated
+    except Exception as e:
+        logger.error(f"[DB] cancel_payment_if_pending exception: {e}")
+        return False
 
 def create_payment(
     user_id: int,

@@ -343,35 +343,63 @@ async def _create_manual_qris_order(query, context, user, package: dict, days: i
         parse_mode="HTML",
     )
 
-    if MANUAL_QRIS_UNIQUE_CODE:
-        total_amount = await adb.allocate_unique_amount(base_price)
-    else:
-        total_amount = base_price
-
-    try:
-        qr_string = generate_dynamic_qris(MANUAL_QRIS_STATIC, total_amount)
-    except Exception as exc:
-        logger.error("[VIP] Gagal generate QRIS dinamis: %s", exc)
-        await msg.edit_text(f"Gagal membuat QRIS. Silakan coba lagi atau hubungi {ADMIN_CONTACT}.")
-        return
-
     exp_dt_jakarta = datetime.now(_JAKARTA_TZ) + timedelta(minutes=MANUAL_QRIS_EXPIRE_MINUTES)
     exp_iso = exp_dt_jakarta.isoformat()
 
-    saved = await adb.create_payment(
+    # ATOMIC: cek existing + alokasi kode unik + generate QRIS + INSERT dalam 1 lock & transaksi
+    res = await adb.create_manual_qris_payment_atomic(
         user_id=user.id,
         order_id=order_id,
-        amount=total_amount,
+        base_amount=base_price,
         package_days=days,
-        payment_number=qr_string,
+        static_qris=MANUAL_QRIS_STATIC,
         expired_at=exp_iso,
-        txn_id=None,
-        payment_method="qris_manual",
+        use_unique_code=MANUAL_QRIS_UNIQUE_CODE,
     )
-    if not saved:
-        logger.error("[VIP] Gagal simpan manual QRIS order ke DB: %s", order_id)
-        await msg.edit_text("Error menyimpan data transaksi. Silakan coba lagi.")
+
+    if not res.get("ok"):
+        if res.get("reason") == "existing":
+            existing_order = res["existing"]
+            pkg_ex = _get_package(existing_order["package_days"])
+            label_ex = pkg_ex["label"] if pkg_ex else f"{existing_order['package_days']} hari"
+            if existing_order["status"] == "waiting_verification":
+                kb_ex = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("RIWAYAT PEMBAYARAN", callback_data="vip_history", style="primary")],
+                    [InlineKeyboardButton("KEMBALI KE MENU", callback_data="back_to_start", style="danger")],
+                ])
+                await msg.edit_text(
+                    f"<b>[ MENUNGGU VERIFIKASI ADMIN ]</b>\n"
+                    f"<blockquote>• Paket    : <b>{label_ex}</b>\n"
+                    f"• Total    : Rp <code>{int(existing_order['amount'])}</code>\n"
+                    f"• Order ID : <code>{existing_order['order_id']}</code></blockquote>\n"
+                    f"Pembayaran Anda sedang dicek admin. VIP aktif otomatis setelah disetujui.",
+                    parse_mode="HTML",
+                    reply_markup=kb_ex,
+                )
+            else:
+                kb_ex = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("SUDAH BAYAR", callback_data=f"confirm_paid_{existing_order['order_id']}", style="success")],
+                    [InlineKeyboardButton("BATALKAN", callback_data=f"cancel_payment_{existing_order['order_id']}", style="danger")],
+                ])
+                await msg.edit_text(
+                    f"<b>[ TRANSAKSI TERTUNDA ]</b>\n"
+                    f"<blockquote>• Paket    : <b>{label_ex}</b>\n"
+                    f"• Total    : Rp <code>{int(existing_order['amount'])}</code>\n"
+                    f"• Order ID : <code>{existing_order['order_id']}</code></blockquote>\n"
+                    f"Tekan <b>SUDAH BAYAR</b> jika sudah transfer, atau <b>BATALKAN</b> untuk buat baru.",
+                    parse_mode="HTML",
+                    reply_markup=kb_ex,
+                )
+            return
+
+        if res.get("reason") == "qris_error":
+            await msg.edit_text(f"Gagal membuat QRIS. Silakan coba lagi atau hubungi {ADMIN_CONTACT}.")
+        else:
+            await msg.edit_text("Error menyimpan data transaksi. Silakan coba lagi.")
         return
+
+    total_amount = res["amount"]
+    qr_string = res["qr_string"]
 
     # Tampilan bersih & mudah diakses: hanya Nama QRIS, Total (ketuk untuk salin), Order ID
     caption = (
@@ -930,20 +958,24 @@ async def handle_cancel_payment(update: Update, context: ContextTypes.DEFAULT_TY
         is_manual_order = payment.get("payment_method") == "qris_manual" or not PAKASIR_QRIS_MODE
         txn_id = payment.get("txn_id")
         if is_manual_order or not txn_id:
-            await adb.update_payment_status(order_id, "cancelled")
+            # ATOMIC: hanya batalkan jika status masih 'pending' (cegah menimpa waiting_verification/completed)
+            cancelled = await adb.cancel_payment_if_pending(order_id, user.id)
             await _delete_qr_message(context.bot, payment)
             try:
                 await query.message.delete()
             except Exception:
                 pass
-            await query.answer("Pembayaran berhasil dibatalkan.", show_alert=True)
+            if cancelled:
+                await query.answer("Pembayaran berhasil dibatalkan.", show_alert=True)
+            else:
+                await query.answer("Pembayaran sudah diproses sebelumnya dan tidak bisa dibatalkan.", show_alert=True)
             from handlers.start import send_fresh_start_menu
             await send_fresh_start_menu(context.bot, user.id, chat_id, user.first_name or "Kawan")
             return
 
         ok = await _pakasir().cancel_transaction(txn_id)
         if ok:
-            await adb.update_payment_status(order_id, "cancelled")
+            await adb.cancel_payment_if_pending(order_id, user.id)
             await _delete_qr_message(context.bot, payment)
             try:
                 await query.message.delete()
