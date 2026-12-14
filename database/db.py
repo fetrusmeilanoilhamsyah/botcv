@@ -398,18 +398,39 @@ def get_top_users(limit=5):
         return [dict(r) for r in rows]
 
 
+def _parse_expiry_naive(raw: str):
+    """Parse format expired_at (baik 'YYYY-MM-DDTHH:MM:SS' maupun 'YYYY-MM-DD HH:MM:SS') ke datetime lokal naive."""
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
+
+
 def get_users_for_expiry_notif():
-    """Get users who expire in ~24 hours and haven't been notified"""
-    # Mencari yang expired_at antara 23 jam sampai 25 jam ke depan
+    """Get users who expire within the next 24 hours (0 < sisa <= 24 jam WIB) and haven't been notified."""
+    now = datetime.now()
+    horizon = timedelta(hours=24)
+    eligible = []
     with get_connection() as conn:
         rows = conn.execute("""
-            SELECT id, expired_at FROM users 
-            WHERE is_member = 1 
-              AND expiry_notified = 0 
+            SELECT id, expired_at FROM users
+            WHERE is_member = 1
+              AND expiry_notified = 0
               AND expired_at IS NOT NULL
-              AND expired_at BETWEEN datetime('now', '+23 hours') AND datetime('now', '+25 hours')
         """).fetchall()
-        return [dict(r) for r in rows]
+    for r in rows:
+        exp = _parse_expiry_naive(r["expired_at"])
+        if exp is None:
+            continue
+        remaining = exp - now
+        if timedelta(0) < remaining <= horizon:
+            eligible.append(dict(r))
+    return eligible
 
 def mark_expiry_notified(user_id: int):
     """Mark that user has been notified about expiry"""
@@ -525,7 +546,7 @@ def set_member_vip(user_id: int, days: int, full_name: str = ""):
             ON CONFLICT(id) DO UPDATE SET
                 is_member  = 1,
                 expired_at = CASE
-                    WHEN expired_at IS NOT NULL AND expired_at > datetime('now')
+                    WHEN expired_at IS NOT NULL AND datetime(expired_at) > datetime('now', 'localtime')
                     THEN datetime(expired_at, '+' || ? || ' days')
                     ELSE ?
                 END,
@@ -545,16 +566,34 @@ def get_vip_expiry(user_id: int):
 
 
 def expire_vip_members():
-    """Batch expire all VIP members whose time has passed. Called on startup/periodic."""
+    """Batch expire all VIP members whose time has passed (jam lokal WIB, support format 'T' & spasi)."""
+    now = datetime.now()
+    expired_ids = []
     with get_connection() as conn:
-        result = conn.execute("""
-            UPDATE users SET is_member = 0, expired_at = NULL
-            WHERE is_member = 1
-              AND expired_at IS NOT NULL
-              AND expired_at < datetime('now')
-        """)
+        rows = conn.execute("""
+            SELECT id, expired_at FROM users
+            WHERE is_member = 1 AND expired_at IS NOT NULL
+        """).fetchall()
+        for r in rows:
+            exp = _parse_expiry_naive(r["expired_at"])
+            if exp is not None and now > exp:
+                expired_ids.append(r["id"])
+
+        if not expired_ids:
+            return 0
+
+        placeholders = ",".join("?" for _ in expired_ids)
+        result = conn.execute(
+            f"UPDATE users SET is_member = 0, expired_at = NULL WHERE id IN ({placeholders})",
+            expired_ids,
+        )
         conn.commit()
-        return result.rowcount
+        count = result.rowcount
+
+    with _vip_cache_lock:
+        for uid in expired_ids:
+            _vip_cache.pop(uid, None)
+    return count
 
 
 def get_all_member_ids():
