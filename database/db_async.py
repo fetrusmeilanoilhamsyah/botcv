@@ -39,6 +39,9 @@ class AsyncDB:
     async def upsert_user(self, user_id: int, username: str, full_name: str):
         return await _run(db.upsert_user, user_id, username, full_name)
 
+    async def register_new_user_with_trial(self, user_id: int, username: str, full_name: str, trial_days: int = 3) -> bool:
+        return await _run(db.register_new_user_with_trial, user_id, username, full_name, trial_days)
+
     async def increment_usage(self, user_id: int):
         return await _run(db.increment_usage, user_id)
 

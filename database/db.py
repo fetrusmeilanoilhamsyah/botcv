@@ -276,6 +276,55 @@ def upsert_user(user_id: int, username: str, full_name: str):
         """, (user_id, username, full_name, datetime.now().isoformat()))
         conn.commit()
 
+
+def register_new_user_with_trial(user_id: int, username: str, full_name: str, trial_days: int = 3) -> bool:
+    """
+    ATOMIC: Daftarkan user baru (yang ID-nya BELUM PERNAH ada di tabel users)
+    dan langsung berikan VIP trial `trial_days` hari dalam 1 operasi INSERT OR IGNORE.
+
+    - Return True  -> user benar-benar BARU di DB (dan trial diberikan jika trial_days > 0).
+    - Return False -> user SUDAH pernah terdaftar di DB (hanya update username/full_name/last_active,
+                      TIDAK pernah mengubah status VIP / memberi trial ulang).
+    """
+    from config import ADMIN_IDS
+
+    now_dt = datetime.now()
+    now_iso = now_dt.isoformat()
+    is_admin_user = user_id in ADMIN_IDS
+
+    if is_admin_user:
+        is_member_val = 1
+        expired_at = None
+    elif trial_days > 0:
+        is_member_val = 1
+        expired_at = (now_dt + timedelta(days=trial_days)).isoformat()
+    else:
+        is_member_val = 0
+        expired_at = None
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """INSERT OR IGNORE INTO users (
+                   id, username, full_name, is_member, expired_at, last_active, expiry_notified
+               )
+               VALUES (?, ?, ?, ?, ?, ?, 0)""",
+            (user_id, username or "", full_name or "", is_member_val, expired_at, now_iso),
+        )
+        inserted = cursor.rowcount > 0
+        if not inserted:
+            conn.execute(
+                """UPDATE users
+                   SET username = ?, full_name = ?, last_active = ?
+                   WHERE id = ?""",
+                (username or "", full_name or "", now_iso, user_id),
+            )
+        conn.commit()
+
+    if inserted:
+        with _vip_cache_lock:
+            _vip_cache.pop(user_id, None)
+    return inserted
+
 def increment_usage(user_id: int):
     """Increment user activity counter"""
     with get_connection() as conn:

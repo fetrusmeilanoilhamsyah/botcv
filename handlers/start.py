@@ -1,14 +1,25 @@
 import asyncio
+import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import ContextTypes
 from database.db_async import adb
 from database import db
-from config import ADMIN_CONTACT, TUTORIAL_LINK
+from config import ADMIN_CONTACT, TUTORIAL_LINK, NEW_USER_TRIAL_DAYS
 from middleware.auth import is_admin
 
 
 _welcome_messages: dict = {}
 _transition_locks: dict = {}  # per-user asyncio.Lock untuk mencegah race condition
+_pending_referrals: dict = {}  # simpan ref_id sementara jika user baru tertahan force-sub channel
+
+
+def remember_pending_referral(user_id: int, ref_id: int):
+    """Simpan ref_id sementara di RAM (dibatasi 1000 entri agar bebas memory leak)."""
+    if ref_id == user_id:
+        return
+    if len(_pending_referrals) >= 1000:
+        _pending_referrals.pop(next(iter(_pending_referrals)), None)
+    _pending_referrals[user_id] = ref_id
 
 
 def _get_transition_lock(user_id: int) -> asyncio.Lock:
@@ -20,11 +31,13 @@ def _get_transition_lock(user_id: int) -> asyncio.Lock:
 def register_welcome_messages(user_id: int, message_ids: list[int]):
     _welcome_messages[user_id] = message_ids
 
+
 def clear_welcome_messages(user_id: int):
     """Hapus tracking welcome message setelah proses selesai.
     Wajib dipanggil di akhir setiap handler agar command berikutnya
     tidak mengedit pesan lama yang sudah jauh ke atas."""
     _welcome_messages.pop(user_id, None)
+
 
 async def delete_welcome_messages(bot, user_id: int, chat_id: int):
     msg_ids = _welcome_messages.pop(user_id, [])
@@ -35,6 +48,7 @@ async def delete_welcome_messages(bot, user_id: int, chat_id: int):
             except Exception:
                 pass
         await asyncio.gather(*(safe_delete(msg_id) for msg_id in msg_ids))
+
 
 async def transition_to_handler(bot, user_id: int, chat_id: int, text: str, reply_markup=None, update: Update = None):
     # Gunakan per-user lock agar tidak ada 2 transisi berjalan bersamaan untuk user yang sama.
@@ -70,7 +84,6 @@ async def transition_to_handler(bot, user_id: int, chat_id: int, text: str, repl
                 asyncio.create_task(_delete_old_msgs_bg())
 
             try:
-                from telegram import ReplyKeyboardRemove
                 actual_markup = reply_markup if not isinstance(reply_markup, ReplyKeyboardRemove) else None
 
                 msg = await bot.edit_message_text(
@@ -88,7 +101,6 @@ async def transition_to_handler(bot, user_id: int, chat_id: int, text: str, repl
                         def __init__(self, msg_id):
                             self.message_id = msg_id
                     return MockMessage(edit_msg_id)
-                import logging
                 logging.getLogger(__name__).warning("Gagal mengedit pesan welcome: %s", e)
 
         # Fallback: Kirim pesan baru jika edit gagal / tidak ada welcome messages
@@ -174,9 +186,99 @@ async def send_fresh_start_menu(bot, user_id: int, chat_id: int, first_name: str
 _new_user_menu_msg_id: dict = {}  # snapshot msg_id untuk notif VIP user baru
 
 
+async def process_new_user_onboarding(
+    bot,
+    user,
+    first_name: str,
+    menu_msg_id: int | None,
+    ref_arg: str | None = None,
+    chat_id: int | None = None,
+):
+    """
+    Onboarding atomik khusus user yang ID-nya BELUM PERNAH terdaftar di DB:
+    - Berikan VIP gratis NEW_USER_TRIAL_DAYS hari (default 3 hari) tepat 1x seumur hidup.
+    - Edit pesan menu utama in-place untuk menampilkan banner hadiah (zero stacking).
+    - Proses referral jika datang dari /start ref_<id> (termasuk setelah lolos force-sub).
+    Dipanggil baik dari cmd_start maupun setelah user baru klik 'SUDAH BERGABUNG' channel.
+    """
+    log = logging.getLogger(__name__)
+    target_chat_id = chat_id or user.id
+    trial_days = max(0, int(NEW_USER_TRIAL_DAYS))
+
+    is_new = await adb.register_new_user_with_trial(
+        user.id,
+        user.username or "",
+        user.full_name or "",
+        trial_days=trial_days,
+    )
+    await adb.increment_usage(user.id)
+
+    pending_ref_id = _pending_referrals.pop(user.id, None)
+
+    if is_new and trial_days > 0 and not is_admin(user.id):
+        log.info("[start] VIP %d hari diberikan ke user baru %s", trial_days, user.id)
+        if menu_msg_id:
+            try:
+                welcome_text = build_menu_text(first_name, user.id)
+                vip_note = (
+                    "\n\n<b>[ HADIAH PENGGUNA BARU ]</b>\n"
+                    f"<blockquote><b>[ STATUS: VIP {trial_days} HARI AKTIF ]</b>\n"
+                    f"🎉 Selamat! Kamu mendapat akses <b>VIP {trial_days} Hari GRATIS</b> secara otomatis sebagai pengguna baru.\n\n"
+                    "• Semua fitur premium sudah bisa digunakan\n"
+                    "• Perpanjang atau dapatkan VIP Gratis via /referal</blockquote>"
+                )
+                keyboard = InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton("TUTORIAL", url=TUTORIAL_LINK, style="danger"),
+                        InlineKeyboardButton("DEVELOPER", url=f"https://t.me/{ADMIN_CONTACT.lstrip('@')}", style="primary")
+                    ]
+                ])
+                await bot.edit_message_text(
+                    chat_id=target_chat_id,
+                    message_id=menu_msg_id,
+                    text=welcome_text + vip_note,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True,
+                )
+            except Exception as e:
+                log.warning("[start] Gagal edit notif VIP user baru %s: %s", user.id, e)
+
+    if is_new:
+        ref_id = None
+        if ref_arg and ref_arg.startswith("ref_"):
+            try:
+                ref_id = int(ref_arg.replace("ref_", ""))
+            except ValueError:
+                ref_id = None
+        elif pending_ref_id:
+            ref_id = pending_ref_id
+
+        if ref_id and ref_id != user.id:
+            await adb.set_referrer(user.id, ref_id)
+            points_added = await adb.add_referral_points(ref_id, 1)
+            if points_added:
+                pts = await adb.get_referral_points(ref_id)
+                try:
+                    await bot.send_message(
+                        chat_id=ref_id,
+                        text=(
+                            "<b>Teman baru bergabung!</b>\n\n"
+                            "Kamu berhasil mengundang teman baru dan mendapatkan <b>1 Poin</b>.\n"
+                            f"• Saldo Poin: <b>{pts['referral_points']} Poin</b>\n"
+                            f"• Total Akumulasi: <b>{pts['total_referral_points_earned']}/50 Poin</b>\n\n"
+                            "Kumpulkan poin dan tukarkan dengan VIP gratis di menu /referal!"
+                        ),
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     first_name = user.first_name or "Kawan"
+    chat_id = update.effective_chat.id
 
     # Hapus pesan command /start dari user agar chat bersih
     if update.message:
@@ -186,78 +288,22 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
     # Kirim fresh start menu secara bersih!
-    sent_msg = await send_fresh_start_menu(context.bot, user.id, update.effective_chat.id, first_name)
+    sent_msg = await send_fresh_start_menu(context.bot, user.id, chat_id, first_name)
     # Snapshot msg_id SEKARANG (sebelum background task bisa pop _welcome_messages)
     new_menu_msg_id = sent_msg.message_id if sent_msg else None
+    ref_arg = context.args[0] if context.args else None
 
     # ── Semua DB + cleanup di background ──────────────────────────────────────
     async def _bg():
-        import logging as _log
         try:
-            is_new = (await adb.get_user(user.id)) is None
-            await adb.upsert_user(user.id, user.username or "", user.full_name or "")
-            await adb.increment_usage(user.id)
-
-            if is_new:
-                # Berikan VIP 7 hari gratis otomatis ke pengguna baru
-                await adb.set_member_vip(user.id, 7, user.full_name or "New User")
-                _log.getLogger(__name__).info("[start] VIP 7 hari diberikan ke user baru %s", user.id)
-                # Edit welcome message menggunakan snapshot msg_id (anti race-condition)
-                if new_menu_msg_id:
-                    try:
-                        welcome_text = build_menu_text(first_name, user.id)
-                        vip_note = (
-                            "\n\n<b>[ HADIAH PENGGUNA BARU ]</b>\n"
-                            "<blockquote><b>[ STATUS: VIP 7 HARI AKTIF ]</b>\n"
-                            "🎉 Selamat! Kamu mendapat akses <b>VIP 7 Hari GRATIS</b> secara otomatis sebagai pengguna baru.\n\n"
-                            "• Semua fitur premium sudah bisa digunakan\n"
-                            "• Perpanjang atau dapatkan VIP Gratis via /referal</blockquote>"
-                        )
-                        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-                        from config import TUTORIAL_LINK, ADMIN_CONTACT
-                        keyboard = InlineKeyboardMarkup([
-                            [
-                                InlineKeyboardButton("TUTORIAL", url=TUTORIAL_LINK, style="danger"),
-                                InlineKeyboardButton("DEVELOPER", url=f"https://t.me/{ADMIN_CONTACT.lstrip('@')}", style="primary")
-                            ]
-                        ])
-                        await context.bot.edit_message_text(
-                            chat_id=user.id,
-                            message_id=new_menu_msg_id,
-                            text=welcome_text + vip_note,
-                            parse_mode="HTML",
-                            reply_markup=keyboard,
-                            disable_web_page_preview=True,
-                        )
-                    except Exception as e:
-                        _log.getLogger(__name__).warning("[start] Gagal edit notif VIP user baru %s: %s", user.id, e)
-
-            if is_new and context.args:
-                arg = context.args[0]
-                if arg.startswith("ref_"):
-                    try:
-                        ref_id = int(arg.replace("ref_", ""))
-                        if ref_id != user.id:
-                            await adb.set_referrer(user.id, ref_id)
-                            points_added = await adb.add_referral_points(ref_id, 1)
-                            if points_added:
-                                pts = await adb.get_referral_points(ref_id)
-                                try:
-                                    await context.bot.send_message(
-                                        chat_id=ref_id,
-                                        text=(
-                                            "<b>Teman baru bergabung!</b>\n\n"
-                                            "Kamu berhasil mengundang teman baru dan mendapatkan <b>1 Poin</b>.\n"
-                                            f"• Saldo Poin: <b>{pts['referral_points']} Poin</b>\n"
-                                            f"• Total Akumulasi: <b>{pts['total_referral_points_earned']}/50 Poin</b>\n\n"
-                                            "Kumpulkan poin dan tukarkan dengan VIP gratis di menu /referal!"
-                                        ),
-                                        parse_mode="HTML"
-                                    )
-                                except Exception:
-                                    pass
-                    except ValueError:
-                        pass
+            await process_new_user_onboarding(
+                context.bot,
+                user,
+                first_name,
+                new_menu_msg_id,
+                ref_arg=ref_arg,
+                chat_id=chat_id,
+            )
 
             db.clear_session(user.id)
             try:
@@ -268,7 +314,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
         except Exception as exc:
-            import logging
             logging.getLogger(__name__).error("[start] bg error: %s", exc)
 
     asyncio.create_task(_bg())
@@ -318,7 +363,6 @@ async def handle_back_to_start(update: Update, context: ContextTypes.DEFAULT_TYP
         if "Message is not modified" in str(e):
             edited_msg = query.message
         else:
-            import logging
             logging.getLogger(__name__).warning("Gagal edit_message_text di back_to_start, fallback ke send: %s", e)
             try:
                 await query.message.delete()
@@ -340,6 +384,4 @@ async def handle_back_to_start(update: Update, context: ContextTypes.DEFAULT_TYP
 
     _welcome_messages.pop(user.id, None)
     register_welcome_messages(user.id, [welcome_msg_id])
-
-
-
+    return welcome_msg_id

@@ -12,6 +12,9 @@ TUTORIAL_LINK = os.getenv("TUTORIAL_LINK", "https://t.me/tutorialnotceve")
 FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "")
 FORCE_SUB_LINK    = os.getenv("FORCE_SUB_LINK", "")
 
+# Durasi VIP trial gratis untuk pengguna baru (ID belum pernah ada di database). Set 0 untuk matikan.
+NEW_USER_TRIAL_DAYS = int(os.getenv("NEW_USER_TRIAL_DAYS", "3"))
+
 TMP_DIR = os.path.join(os.path.dirname(__file__), "tmp", "sessions")
 
 # ── File handling limits ──────────────────────────────────────────────────────

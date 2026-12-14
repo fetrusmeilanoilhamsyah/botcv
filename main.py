@@ -402,6 +402,16 @@ def light_rate_limiter(func):
         user_id = update.effective_user.id
         _user_last_active[user_id] = time.time()
 
+        # Simpan kode referral /start ref_<id> sebelum dicegat force-sub channel
+        if update.message and update.message.text and update.message.text.startswith("/start "):
+            parts = update.message.text.strip().split(maxsplit=1)
+            if len(parts) == 2 and parts[1].startswith("ref_"):
+                try:
+                    from handlers.start import remember_pending_referral
+                    remember_pending_referral(user_id, int(parts[1].replace("ref_", "")))
+                except ValueError:
+                    pass
+
         # --- FORCE JOIN CHANNEL CHECK ---
         if is_vip_admin_cb or (update.callback_query and update.callback_query.data == "check_channel_join"):
             pass
@@ -623,10 +633,20 @@ async def cb_check_channel_join(update: Update, context):
 
     is_member = await check_channel_membership(context.bot, user_id)
     if is_member:
-        # Langsung jawab tanpa popup lalu redirect ke menu utama
+        # Langsung jawab tanpa popup lalu redirect ke menu utama + berikan VIP trial jika user baru
         await query.answer()
-        from handlers.start import handle_back_to_start
-        await handle_back_to_start(update, context)
+        from handlers.start import handle_back_to_start, process_new_user_onboarding
+        menu_msg_id = await handle_back_to_start(update, context)
+        user = query.from_user
+        asyncio.create_task(
+            process_new_user_onboarding(
+                context.bot,
+                user,
+                user.first_name or "Kawan",
+                menu_msg_id,
+                chat_id=query.message.chat_id if query.message else user.id,
+            )
+        )
     else:
         # Edit pesan di tempat, bukan popup show_alert
         await query.answer()
