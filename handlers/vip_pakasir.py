@@ -506,6 +506,8 @@ async def _send_qr_photo_or_fallback(bot, user_id: int, loading_msg, qr_string: 
                 await loading_msg.delete()
             except Exception as e:
                 logger.debug("[VIP] Gagal hapus loading message: %s", e)
+            from handlers.start import _welcome_messages
+            _welcome_messages.pop(user_id, None)
             qr_chat_id = sent.chat_id
             qr_message_id = sent.message_id
         except Exception as exc:
@@ -615,7 +617,7 @@ async def handle_confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE
     pkg = _get_package(payment["package_days"])
     pkg_label = pkg["label"] if pkg else f"{payment['package_days']} Hari"
 
-    await context.bot.send_message(
+    waiting_msg = await context.bot.send_message(
         chat_id=chat_id,
         text=(
             f"<b>[ MENUNGGU VERIFIKASI ]</b>\n"
@@ -629,6 +631,61 @@ async def handle_confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE
             [InlineKeyboardButton("KEMBALI KE MENU", callback_data="back_to_start", style="primary")]
         ]),
     )
+    # Simpan message_id pesan status ini agar bisa di-edit in-place saat di-approve/tolak (anti numpuk)
+    from handlers.start import register_welcome_messages
+    register_welcome_messages(user.id, [waiting_msg.message_id])
+    await adb.update_payment_qr_message(order_id, waiting_msg.chat_id, waiting_msg.message_id)
+
+
+async def _edit_or_send_buyer_status(bot, payment: dict, buyer_id: int, text: str, reply_markup) -> bool:
+    """
+    Edit pesan [ MENUNGGU VERIFIKASI ] milik pembeli secara in-place agar chat tidak menumpuk.
+    Fallback ke send_message hanya jika pesan lama sudah terhapus/berupa foto.
+    """
+    from handlers.start import _welcome_messages, register_welcome_messages
+
+    candidates = []
+    saved_msg_id = payment.get("qr_message_id")
+    saved_chat_id = payment.get("qr_chat_id") or buyer_id
+    if saved_msg_id:
+        candidates.append((saved_chat_id, saved_msg_id))
+
+    welcome_ids = _welcome_messages.get(buyer_id, [])
+    if welcome_ids and welcome_ids[0] != saved_msg_id:
+        candidates.append((buyer_id, welcome_ids[0]))
+
+    for target_chat_id, target_msg_id in candidates:
+        try:
+            await bot.edit_message_text(
+                chat_id=target_chat_id,
+                message_id=target_msg_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+            register_welcome_messages(buyer_id, [target_msg_id])
+            return True
+        except Exception as exc:
+            if "Message is not modified" in str(exc):
+                register_welcome_messages(buyer_id, [target_msg_id])
+                return True
+            logger.debug("[VIP] Gagal edit pesan status buyer %s (msg=%s): %s", buyer_id, target_msg_id, exc)
+
+    # Jika pesan lama berupa foto QR / tidak bisa diedit, hapus dulu sebelum kirim baru
+    await _delete_qr_message(bot, payment)
+    try:
+        sent = await bot.send_message(
+            chat_id=buyer_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
+        register_welcome_messages(buyer_id, [sent.message_id])
+        await adb.update_payment_qr_message(payment["order_id"], sent.chat_id, sent.message_id)
+        return True
+    except Exception as exc:
+        logger.warning("[VIP] Gagal kirim notif status ke user %s: %s", buyer_id, exc)
+        return False
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -668,7 +725,6 @@ async def handle_admin_approve_payment(update: Update, context: ContextTypes.DEF
     user_row = await adb.get_user(buyer_id)
     full_name = dict(user_row).get("full_name", "") if user_row else ""
     await adb.set_member_vip(user_id=buyer_id, days=days, full_name=full_name)
-    await _delete_qr_message(context.bot, payment)
 
     # Ambil expiry terbaru untuk info ke pembeli
     expiry_str = "-"
@@ -685,27 +741,21 @@ async def handle_admin_approve_payment(update: Update, context: ContextTypes.DEF
     pkg = _get_package(days)
     pkg_label = pkg["label"] if pkg else f"{days} Hari"
 
-    # Kirim notifikasi sukses ke pembeli
-    buyer_notified = True
-    try:
-        await context.bot.send_message(
-            chat_id=buyer_id,
-            text=(
-                f"<b>[ PEMBAYARAN DISETUJUI — VIP AKTIF! ]</b>\n"
-                f"<blockquote>• Order ID   : <code>{order_id}</code>\n"
-                f"• Paket      : <b>{pkg_label}</b>\n"
-                f"• Total      : <code>{_fmt_price(payment['amount'])}</code>\n"
-                f"• Aktif s/d  : <code>{expiry_str}</code></blockquote>\n"
-                f"Terima kasih! Semua fitur VIP kini sudah aktif di akun Anda."
-            ),
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("BUKA MENU UTAMA", callback_data="back_to_start", style="success")]
-            ]),
-        )
-    except Exception as exc:
-        buyer_notified = False
-        logger.warning("[VIP] Gagal kirim notif approve ke user %s: %s", buyer_id, exc)
+    # Edit pesan [ MENUNGGU VERIFIKASI ] di atas secara in-place (anti numpuk)
+    approve_text = (
+        f"<b>[ PEMBAYARAN DISETUJUI — VIP AKTIF! ]</b>\n"
+        f"<blockquote>• Order ID   : <code>{order_id}</code>\n"
+        f"• Paket      : <b>{pkg_label}</b>\n"
+        f"• Total      : <code>{_fmt_price(payment['amount'])}</code>\n"
+        f"• Aktif s/d  : <code>{expiry_str}</code></blockquote>\n"
+        f"Terima kasih! Semua fitur VIP kini sudah aktif di akun Anda."
+    )
+    approve_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("BUKA MENU UTAMA", callback_data="back_to_start", style="success")]
+    ])
+    buyer_notified = await _edit_or_send_buyer_status(
+        context.bot, payment, buyer_id, approve_text, approve_kb
+    )
 
     admin_tag = f"@{html.escape(admin.username)}" if admin.username else html.escape(admin.full_name or str(admin.id))
     now_wib = datetime.now(_JAKARTA_TZ).strftime("%d/%m/%Y %H:%M WIB")
@@ -744,26 +794,18 @@ async def handle_admin_reject_payment(update: Update, context: ContextTypes.DEFA
         return
 
     buyer_id = payment["user_id"]
-    await _delete_qr_message(context.bot, payment)
-
-    try:
-        await context.bot.send_message(
-            chat_id=buyer_id,
-            text=(
-                f"<b>[ PEMBAYARAN DITOLAK ]</b>\n"
-                f"<blockquote>• Order ID : <code>{order_id}</code>\n"
-                f"• Total    : Rp <code>{int(payment['amount'])}</code></blockquote>\n"
-                f"Dana belum terdeteksi masuk atau nominal tidak sesuai.\n"
-                f"Jika sudah transfer, hubungi {ADMIN_CONTACT} dengan menyertakan Order ID di atas."
-            ),
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("COBA BELI LAGI", callback_data="show_vip_menu", style="primary")],
-                [InlineKeyboardButton("MENU UTAMA", callback_data="back_to_start", style="danger")],
-            ]),
-        )
-    except Exception as exc:
-        logger.warning("[VIP] Gagal kirim notif reject ke user %s: %s", buyer_id, exc)
+    reject_text = (
+        f"<b>[ PEMBAYARAN DITOLAK ]</b>\n"
+        f"<blockquote>• Order ID : <code>{order_id}</code>\n"
+        f"• Total    : Rp <code>{int(payment['amount'])}</code></blockquote>\n"
+        f"Dana belum terdeteksi masuk atau nominal tidak sesuai.\n"
+        f"Jika sudah transfer, hubungi {ADMIN_CONTACT} dengan menyertakan Order ID di atas."
+    )
+    reject_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("COBA BELI LAGI", callback_data="show_vip_menu", style="primary")],
+        [InlineKeyboardButton("MENU UTAMA", callback_data="back_to_start", style="danger")],
+    ])
+    await _edit_or_send_buyer_status(context.bot, payment, buyer_id, reject_text, reject_kb)
 
     admin_tag = f"@{html.escape(admin.username)}" if admin.username else html.escape(admin.full_name or str(admin.id))
     now_wib = datetime.now(_JAKARTA_TZ).strftime("%d/%m/%Y %H:%M WIB")
@@ -800,22 +842,42 @@ async def cmd_pending_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_admin(update, context):
         return
 
+    from handlers.start import transition_to_handler
+
     waiting_list = await adb.get_waiting_payments(limit=10)
     chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    is_cb = bool(update.callback_query)
+
+    back_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("KEMBALI", callback_data="admin_panel_menu" if is_cb else "back_to_start", style="danger")]
+    ])
 
     if not waiting_list:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="<b>[ ANTRIAN VERIFIKASI VIP ]</b>\nTidak ada pembayaran yang sedang menunggu verifikasi.",
-            parse_mode="HTML",
+        empty_text = (
+            "<b>[ ANTRIAN VERIFIKASI VIP ]</b>\n"
+            "<blockquote>Tidak ada pembayaran yang sedang menunggu verifikasi.</blockquote>"
         )
+        if is_cb:
+            try:
+                await update.callback_query.edit_message_text(empty_text, parse_mode="HTML", reply_markup=back_kb)
+                return
+            except Exception:
+                pass
+        await transition_to_handler(context.bot, user_id, chat_id, empty_text, reply_markup=back_kb, update=update)
         return
 
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=f"<b>[ ANTRIAN VERIFIKASI VIP ]</b>\nDitemukan <b>{len(waiting_list)}</b> pembayaran menunggu verifikasi:",
-        parse_mode="HTML",
+    header_text = (
+        f"<b>[ ANTRIAN VERIFIKASI VIP ]</b>\n"
+        f"<blockquote>Ditemukan <b>{len(waiting_list)}</b> pembayaran menunggu verifikasi:</blockquote>"
     )
+    if is_cb:
+        try:
+            await update.callback_query.edit_message_text(header_text, parse_mode="HTML", reply_markup=back_kb)
+        except Exception:
+            await transition_to_handler(context.bot, user_id, chat_id, header_text, reply_markup=back_kb, update=update)
+    else:
+        await transition_to_handler(context.bot, user_id, chat_id, header_text, reply_markup=back_kb, update=update)
 
     for p in waiting_list:
         user_label = _format_user_label(p["user_id"], p.get("username") or "", p.get("full_name") or "")

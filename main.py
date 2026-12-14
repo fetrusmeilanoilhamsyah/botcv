@@ -868,18 +868,26 @@ async def job_expire_pending_payments(context):
                     except Exception as e:
                         logger.debug("[Job] Gagal menghapus pesan QR untuk order %s: %s", p["order_id"], e)
                 
-                # 2. Kirim notifikasi kedaluwarsa ke user
+                # 2. Kirim / edit notifikasi kedaluwarsa secara rapi (terdaftar di welcome_messages agar tidak numpuk)
                 try:
+                    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+                    from handlers.start import transition_to_handler
                     text_msg = (
-                        f"⏰ <b>Pembayaran Kedaluwarsa!</b>\n\n"
-                        f"Batas waktu pembayaran QRIS selama {expire_minutes} menit telah habis.\n"
-                        f"Order ID: <code>{p['order_id']}</code>\n\n"
-                        f"Jika Anda masih ingin membeli VIP, silakan gunakan perintah /vip kembali."
+                        f"<b>[ PEMBAYARAN KEDALUWARSA ]</b>\n"
+                        f"<blockquote>• Order ID : <code>{p['order_id']}</code>\n"
+                        f"• Batas    : <code>{expire_minutes} Menit</code></blockquote>\n"
+                        f"Batas waktu pembayaran QRIS telah habis. Silakan pilih paket kembali jika masih ingin membeli VIP."
                     )
-                    await context.bot.send_message(
-                        chat_id=p["user_id"],
-                        text=text_msg,
-                        parse_mode="HTML"
+                    kb_exp = InlineKeyboardMarkup([
+                        [InlineKeyboardButton("BELI VIP LAGI", callback_data="show_vip_menu", style="primary")],
+                        [InlineKeyboardButton("MENU UTAMA", callback_data="back_to_start", style="danger")],
+                    ])
+                    await transition_to_handler(
+                        context.bot,
+                        p["user_id"],
+                        p["user_id"],
+                        text_msg,
+                        reply_markup=kb_exp,
                     )
                 except Exception as e:
                     logger.debug("[Job] Gagal mengirim notifikasi kedaluwarsa ke user %s: %s", p["user_id"], e)
