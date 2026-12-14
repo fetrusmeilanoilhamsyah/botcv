@@ -178,6 +178,7 @@ try:
     from handlers.vip_pakasir import (
         cmd_vip,
         cmd_pending_vip,
+        cmd_chatid,
         handle_buy_vip,
         handle_check_payment,
         handle_cancel_payment,
@@ -299,7 +300,17 @@ def rate_limiter(func):
         if not update or not update.effective_user:
             return await func(update, context)
 
-        if await check_maintenance_and_block(update, context):
+        # Callback approve/reject admin di grup: biarkan handler cek ADMIN_IDS sendiri
+        # agar klik non-admin tidak menimpa/merusak kartu verifikasi di grup.
+        is_vip_admin_cb = bool(
+            update.callback_query
+            and update.callback_query.data
+            and (
+                update.callback_query.data.startswith("vip_admin_approve_")
+                or update.callback_query.data.startswith("vip_admin_reject_")
+            )
+        )
+        if not is_vip_admin_cb and await check_maintenance_and_block(update, context):
             return
 
         user_id = update.effective_user.id
@@ -320,7 +331,7 @@ def rate_limiter(func):
             _user_last_click[user_id] = now
 
         # --- FORCE JOIN CHANNEL CHECK ---
-        if update.callback_query and update.callback_query.data == "check_channel_join":
+        if is_vip_admin_cb or (update.callback_query and update.callback_query.data == "check_channel_join"):
             pass
         else:
             from middleware.auth import require_channel_join
@@ -340,7 +351,17 @@ def file_rate_limiter(func):
         if not update or not update.effective_user:
             return await func(update, context)
 
-        if await check_maintenance_and_block(update, context):
+        # Callback approve/reject admin di grup: biarkan handler cek ADMIN_IDS sendiri
+        # agar klik non-admin tidak menimpa/merusak kartu verifikasi di grup.
+        is_vip_admin_cb = bool(
+            update.callback_query
+            and update.callback_query.data
+            and (
+                update.callback_query.data.startswith("vip_admin_approve_")
+                or update.callback_query.data.startswith("vip_admin_reject_")
+            )
+        )
+        if not is_vip_admin_cb and await check_maintenance_and_block(update, context):
             return
 
         user_id = update.effective_user.id
@@ -365,14 +386,24 @@ def light_rate_limiter(func):
         if not update or not update.effective_user:
             return await func(update, context)
 
-        if await check_maintenance_and_block(update, context):
+        # Callback approve/reject admin di grup: biarkan handler cek ADMIN_IDS sendiri
+        # agar klik non-admin tidak menimpa/merusak kartu verifikasi di grup.
+        is_vip_admin_cb = bool(
+            update.callback_query
+            and update.callback_query.data
+            and (
+                update.callback_query.data.startswith("vip_admin_approve_")
+                or update.callback_query.data.startswith("vip_admin_reject_")
+            )
+        )
+        if not is_vip_admin_cb and await check_maintenance_and_block(update, context):
             return
 
         user_id = update.effective_user.id
         _user_last_active[user_id] = time.time()
 
         # --- FORCE JOIN CHANNEL CHECK ---
-        if update.callback_query and update.callback_query.data == "check_channel_join":
+        if is_vip_admin_cb or (update.callback_query and update.callback_query.data == "check_channel_join"):
             pass
         else:
             from middleware.auth import require_channel_join
@@ -1064,6 +1095,7 @@ def main():
 
     if VIP_PAKASIR_MODE:
         app.add_handler(CommandHandler("pendingvip",                                    rate_limiter(cmd_pending_vip)))
+        app.add_handler(CommandHandler("chatid",                                        cmd_chatid))
         app.add_handler(CallbackQueryHandler(rate_limiter(handle_buy_vip),              pattern="^buy_vip_"))
         app.add_handler(CallbackQueryHandler(rate_limiter(handle_check_payment),        pattern="^check_payment_"))
         app.add_handler(CallbackQueryHandler(rate_limiter(handle_cancel_payment),       pattern="^cancel_payment_"))

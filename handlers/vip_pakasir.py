@@ -17,6 +17,8 @@ from config import (
     MANUAL_QRIS_MERCHANT,
     MANUAL_QRIS_STATIC,
     MANUAL_QRIS_UNIQUE_CODE,
+    PAYMENT_NOTIFY_CHAT_ID,
+    PAYMENT_NOTIFY_TOPIC_ID,
 )
 from database.db_async import adb
 from middleware.auth import require_admin
@@ -590,29 +592,48 @@ async def handle_confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE
     except Exception:
         pass
 
-    # Kirim notifikasi teks ringan ke semua admin (1 klik Approve / Tolak)
+    # Kirim notifikasi teks ringan ke grup khusus payment (atau fallback ke DM ADMIN_IDS)
     time_wib = datetime.now(_JAKARTA_TZ).strftime("%d/%m/%Y %H:%M WIB")
     user_label = _format_user_label(user.id, user.username or "", user.full_name or "")
     admin_text = _build_admin_verify_text(payment, user_label, time_wib)
     admin_kb = _build_admin_verify_kb(order_id)
 
     sent_to_admin = 0
-    for admin_id in ADMIN_IDS:
-        if not admin_id:
-            continue
+    if PAYMENT_NOTIFY_CHAT_ID:
         try:
-            await context.bot.send_message(
-                chat_id=admin_id,
-                text=admin_text,
-                parse_mode="HTML",
-                reply_markup=admin_kb,
-            )
+            send_kwargs = {
+                "chat_id": PAYMENT_NOTIFY_CHAT_ID,
+                "text": admin_text,
+                "parse_mode": "HTML",
+                "reply_markup": admin_kb,
+            }
+            if PAYMENT_NOTIFY_TOPIC_ID:
+                send_kwargs["message_thread_id"] = PAYMENT_NOTIFY_TOPIC_ID
+            await context.bot.send_message(**send_kwargs)
             sent_to_admin += 1
         except Exception as exc:
-            logger.error("[VIP] Gagal kirim notif konfirmasi %s ke admin %s: %s", order_id, admin_id, exc)
+            logger.error(
+                "[VIP] Gagal kirim notif konfirmasi %s ke grup payment %s: %s (fallback ke DM admin)",
+                order_id, PAYMENT_NOTIFY_CHAT_ID, exc,
+            )
 
     if sent_to_admin == 0:
-        logger.error("[VIP] Tidak ada admin yang berhasil menerima konfirmasi order %s!", order_id)
+        for admin_id in ADMIN_IDS:
+            if not admin_id:
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=admin_text,
+                    parse_mode="HTML",
+                    reply_markup=admin_kb,
+                )
+                sent_to_admin += 1
+            except Exception as exc:
+                logger.error("[VIP] Gagal kirim notif konfirmasi %s ke admin %s: %s", order_id, admin_id, exc)
+
+    if sent_to_admin == 0:
+        logger.error("[VIP] Tidak ada target admin/grup yang berhasil menerima konfirmasi order %s!", order_id)
 
     pkg = _get_package(payment["package_days"])
     pkg_label = pkg["label"] if pkg else f"{payment['package_days']} Hari"
@@ -885,6 +906,29 @@ async def cmd_pending_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = _build_admin_verify_text(p, user_label, created_txt)
         kb = _build_admin_verify_kb(p["order_id"])
         await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
+
+
+async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Perintah khusus admin (/chatid) untuk melihat Chat ID & Topic ID grup saat setup."""
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat or user.id not in ADMIN_IDS:
+        return
+
+    thread_id = getattr(update.message, "message_thread_id", None) if update.message else None
+    title = html.escape(chat.title or chat.full_name or "-")
+    topic_line = f"\n• Topic ID : <code>{thread_id}</code>" if thread_id else ""
+    await context.bot.send_message(
+        chat_id=chat.id,
+        text=(
+            f"<b>[ INFO CHAT ]</b>\n"
+            f"<blockquote>• Nama     : <b>{title}</b>\n"
+            f"• Tipe     : <code>{chat.type}</code>\n"
+            f"• Chat ID  : <code>{chat.id}</code>{topic_line}</blockquote>"
+        ),
+        parse_mode="HTML",
+        **({"message_thread_id": thread_id} if thread_id else {}),
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────

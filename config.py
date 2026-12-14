@@ -48,6 +48,12 @@ MANUAL_QRIS_MERCHANT       = os.getenv("MANUAL_QRIS_MERCHANT", "").strip()
 MANUAL_QRIS_EXPIRE_MINUTES = int(os.getenv("MANUAL_QRIS_EXPIRE_MINUTES", "10"))
 MANUAL_QRIS_UNIQUE_CODE    = os.getenv("MANUAL_QRIS_UNIQUE_CODE", "true").lower() == "true"
 
+# Grup khusus notifikasi & approval pembayaran VIP (kosong = kirim ke DM ADMIN_IDS)
+_raw_pay_chat = os.getenv("PAYMENT_NOTIFY_CHAT_ID", "").strip()
+PAYMENT_NOTIFY_CHAT_ID = int(_raw_pay_chat) if _raw_pay_chat and _raw_pay_chat.lstrip("-").isdigit() else None
+_raw_pay_topic = os.getenv("PAYMENT_NOTIFY_TOPIC_ID", "").strip()
+PAYMENT_NOTIFY_TOPIC_ID = int(_raw_pay_topic) if _raw_pay_topic and _raw_pay_topic.isdigit() else None
+
 # ── Webhook security ─────────────────────────────────────────────────────────
 # Set PAKASIR_WEBHOOK_SECRET di .env untuk verifikasi HMAC signature.
 # Generate: python3 -c "import secrets; print(secrets.token_hex(32))"
