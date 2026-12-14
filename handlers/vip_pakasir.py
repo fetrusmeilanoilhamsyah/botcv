@@ -90,12 +90,12 @@ MERCHANT_NAME = (
 
 # --- Paket ---
 PAKET = [
-    {"label": "2 Hari",    "days":  2, "price":  2_000},
-    {"label": "1 Minggu",  "days":  7, "price":  5_000},
-    {"label": "2 Minggu",  "days": 14, "price": 10_000},
-    {"label": "3 Minggu",  "days": 21, "price": 15_000},
-    {"label": "1 Bulan",   "days": 30, "price": 20_000},
-    {"label": "365 Hari",  "days": 365, "price": 100_000},
+    {"label": "2 Hari",    "days":  2, "price":  3_000},
+    {"label": "1 Minggu",  "days":  7, "price":  8_000},
+    {"label": "2 Minggu",  "days": 14, "price": 14_000},
+    {"label": "3 Minggu",  "days": 21, "price": 20_000},
+    {"label": "1 Bulan",   "days": 30, "price": 25_000},
+    {"label": "365 Hari",  "days": 365, "price": 135_000},
 ]
 
 _STATUS_EMOJI = {
@@ -217,16 +217,16 @@ async def cmd_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if QRIS_ENABLED:
         rows = [
             [
-                InlineKeyboardButton("2 HARI — 2K", callback_data="buy_vip_2", style="primary"),
-                InlineKeyboardButton("1 MINGGU — 5K", callback_data="buy_vip_7", style="primary")
+                InlineKeyboardButton("2 HARI — 3K", callback_data="buy_vip_2", style="primary"),
+                InlineKeyboardButton("1 MINGGU — 8K", callback_data="buy_vip_7", style="primary")
             ],
             [
-                InlineKeyboardButton("2 MINGGU — 10K", callback_data="buy_vip_14", style="primary"),
-                InlineKeyboardButton("3 MINGGU — 15K", callback_data="buy_vip_21", style="primary")
+                InlineKeyboardButton("2 MINGGU — 14K", callback_data="buy_vip_14", style="primary"),
+                InlineKeyboardButton("3 MINGGU — 20K", callback_data="buy_vip_21", style="primary")
             ],
             [
-                InlineKeyboardButton("1 BULAN — 20K", callback_data="buy_vip_30", style="primary"),
-                InlineKeyboardButton("365 HARI — 100K", callback_data="buy_vip_365", style="primary")
+                InlineKeyboardButton("1 BULAN — 25K", callback_data="buy_vip_30", style="primary"),
+                InlineKeyboardButton("365 HARI — 135K", callback_data="buy_vip_365", style="primary")
             ],
             [InlineKeyboardButton("TUKAR KODE PROMO", callback_data="vip_redeem_code", style="primary")],
             [InlineKeyboardButton("RIWAYAT PEMBAYARAN", callback_data="vip_history", style="success")],
